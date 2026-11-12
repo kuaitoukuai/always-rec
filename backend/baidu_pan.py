@@ -65,22 +65,46 @@ class BaiduPan:
 
     # ---------- 读 ----------
 
-    def list_dir(self, remote_dir: str, limit: int = 1000) -> list[dict]:
-        params = self._base_params()
-        params.update(
-            {"dir": remote_dir, "order": "time", "start": 0, "limit": limit, "logid": self._logid()}
-        )
-        r = self.sess.get(
-            "https://pan.baidu.com/api/list", params=params, headers=self._headers(), timeout=30
-        )
-        j = r.json()
-        if j.get("errno") != 0:
-            raise BaiduPanError(f"list({remote_dir}) errno={j.get('errno')} {r.text[:200]}")
-        return j.get("list", [])
+    def list_dir(self, remote_dir: str, limit: int = 1000, max_items: int = 50_000) -> list[dict]:
+        """
+        列目录，自动翻页。
+
+        网盘单次最多返回 limit 项（默认 1000）。原来只取第一页，
+        日积月累超过 1000 个片段后，后面的文件会"凭空消失"。
+        """
+        out: list[dict] = []
+        start = 0
+        while start < max_items:
+            params = self._base_params()
+            params.update(
+                {
+                    "dir": remote_dir,
+                    "order": "time",
+                    "start": start,
+                    "limit": limit,
+                    "logid": self._logid(),
+                }
+            )
+            r = self.sess.get(
+                "https://pan.baidu.com/api/list",
+                params=params,
+                headers=self._headers(),
+                timeout=30,
+            )
+            j = r.json()
+            if j.get("errno") != 0:
+                raise BaiduPanError(f"list({remote_dir}) errno={j.get('errno')} {r.text[:200]}")
+
+            items = j.get("list", [])
+            out.extend(items)
+            if len(items) < limit:
+                break
+            start += limit
+        return out
 
     def exists(self, remote_dir: str) -> bool:
         try:
-            self.list_dir(remote_dir, limit=1)
+            self.list_dir(remote_dir, limit=1, max_items=1)
             return True
         except BaiduPanError:
             return False
@@ -213,9 +237,35 @@ class BaiduPan:
         if "md5" not in j and j.get("errno") not in (0, None):
             raise BaiduPanError(f"upload part {seq} failed: {r.text[:200]}")
 
+    # ---------- 删除 ----------
+
+    def delete(self, remote_path: str) -> bool:
+        """
+        删除单个远端文件。不存在（errno=-9）也当成功。
+
+        为什么需要：`/api/create` 遇到同名文件默认**新建副本**
+        （`2026-11-06_20261106_175555.json` 就是这么来的），
+        每回写一次就多一份垃圾。要"覆盖"只能先删再传。
+        """
+        params = self._base_params()
+        params.update({"opera": "delete", "logid": self._logid()})
+        r = self.sess.post(
+            "https://pan.baidu.com/api/filemanager",
+            params=params,
+            data={"filelist": json.dumps([remote_path], ensure_ascii=False)},
+            headers=self._headers(),
+            timeout=30,
+        )
+        try:
+            j = r.json()
+        except Exception:
+            return False
+        return j.get("errno") in (0, -9)
+
     # ---------- 下载 ----------
 
-    def get_dlink(self, remote_path: str) -> str:
+    def get_filemeta(self, remote_path: str) -> dict:
+        """取完整元信息；size 用于下载校验（CDN chunked 响应没有 Content-Length）。"""
         params = self._base_params()
         params.update(
             {"target": json.dumps([remote_path]), "dlink": 1, "logid": self._logid()}
@@ -232,19 +282,51 @@ class BaiduPan:
         info = j.get("info") or []
         if not info:
             raise BaiduPanError(f"filemetas 没有返回 {remote_path}")
-        return info[0]["dlink"]
+        return info[0]
+
+    def get_dlink(self, remote_path: str) -> str:
+        return self.get_filemeta(remote_path)["dlink"]
 
     def download(self, remote_path: str, local_path: str) -> int:
-        dlink = self.get_dlink(remote_path)
+        """
+        先写 .part，校验字节数后再改名。
+        否则网络中断留下的半截文件会被后续流程当成完整音频，
+        转写出来是空的，还会被永久缓存成"这段没人说话"。
+        """
+        meta = self.get_filemeta(remote_path)
+        dlink = meta["dlink"]
+        # filemetas 的 size 比 CDN 响应头可靠：chunked 传输没有 Content-Length，
+        # 原来 expected=0 会直接跳过校验，把半截文件转正。
+        remote_size = int(meta.get("size") or 0)
         os.makedirs(os.path.dirname(local_path) or ".", exist_ok=True)
+        tmp = local_path + ".part"
         with self.sess.get(
             dlink, headers=self._headers(), stream=True, timeout=120, allow_redirects=True
         ) as r:
             r.raise_for_status()
+            expected = remote_size or int(r.headers.get("Content-Length") or 0)
             total = 0
-            with open(local_path, "wb") as f:
+            with open(tmp, "wb") as f:
                 for block in r.iter_content(256 * 1024):
                     if block:
                         f.write(block)
                         total += len(block)
+
+        if expected and total != expected:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise BaiduPanError(f"下载不完整 {remote_path}: {total}/{expected}")
+
+        if total == 0:
+            raise BaiduPanError(f"下载为空 {remote_path}")
+        if not expected and local_path.endswith(".aac"):
+            # 没有任何长度信息时，至少确认它是 ADTS AAC 而不是错误页
+            with open(tmp, "rb") as f:
+                head = f.read(2)
+            if len(head) < 2 or head[0] != 0xFF or (head[1] & 0xF0) != 0xF0:
+                os.remove(tmp)
+                raise BaiduPanError(f"下载内容不是 ADTS AAC（无长度可校验）{remote_path}")
+        os.replace(tmp, local_path)
         return total

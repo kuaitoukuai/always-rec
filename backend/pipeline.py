@@ -21,6 +21,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import asr as asr_mod
+import db as db_mod
+import llm
+import publish as publish_mod
+import summary
+import textclean as tc
 
 ID_RE = re.compile(r"(\d{8})_(\d{6})_(\d{4})")
 HERE = Path(__file__).resolve().parent
@@ -32,6 +37,8 @@ class Clip:
     clip_id: str
     start: datetime
     duration_ms: int = 0
+    # 设备名，对应网盘上的子目录；空字符串表示老布局（所有设备混在一起）
+    device: str = ""
 
     @property
     def seconds(self) -> float:
@@ -98,7 +105,12 @@ def collect_local(src: str) -> list[Clip]:
     return sorted(clips, key=lambda c: c.start)
 
 
-def collect_pan(cfg: dict, work_dir: Path, date_filter: str | None = None) -> list[Clip]:
+def collect_pan(
+    cfg: dict,
+    work_dir: Path,
+    date_filter: str | None = None,
+    devices: list[str] | None = None,
+) -> list[Clip]:
     from baidu_pan import BaiduPan
 
     pan = BaiduPan(cfg["baidu"]["cookie_file"])
@@ -106,98 +118,189 @@ def collect_pan(cfg: dict, work_dir: Path, date_filter: str | None = None) -> li
     local_root = work_dir / "download"
     local_root.mkdir(parents=True, exist_ok=True)
 
-    days = [date_filter] if date_filter else None
-    if not days:
-        days = [
-            it["server_filename"]
-            for it in pan.list_dir(remote_root)
-            if it.get("isdir")
-        ]
-        # 网盘目录按日期命名，只处理形如 2026-11-06 的
-        days = [d for d in days if re.fullmatch(r"\d{4}-\d{2}-\d{2}", d)]
+    days_filter = date_filter
+    entries = pan.list_dir(remote_root)
+
+    # 网盘布局有两种，都要兼容：
+    #   新：/录音记录/<设备>/2026-11-06/*.aac
+    #   旧：/录音记录/2026-11-06/*.aac        （所有设备混在一起）
+    device_dirs: list[str] = []
+    legacy_days: list[str] = []
+    for it in entries:
+        if not it.get("isdir"):
+            continue
+        name = it.get("server_filename", "")
+        if name.startswith("_"):  # _状态 之类的辅助目录
+            continue
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", name):
+            legacy_days.append(name)
+        else:
+            device_dirs.append(name)
+
+    # (设备名, 远程目录, 本地目录)；设备名空字符串代表旧布局
+    targets: list[tuple[str, str, Path]] = []
+    for dev in sorted(device_dirs):
+        if devices and dev not in devices:
+            continue
+        if days_filter:
+            days = [days_filter]
+        else:
+            try:
+                days = [
+                    d["server_filename"]
+                    for d in pan.list_dir(f"{remote_root}/{dev}")
+                    if d.get("isdir") and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d["server_filename"])
+                ]
+            except Exception as e:
+                print(f"  [跳过] {dev}: {e}")
+                continue
+        for day in sorted(days):
+            targets.append((dev, f"{remote_root}/{dev}/{day}", local_root / dev / day))
+
+    for day in sorted(legacy_days if not days_filter else [days_filter]):
+        # 旧布局（<根>/<日期>/）里的音频其实只可能来自最早那台手机，
+        # 用 config 的 legacy_device 认领，否则它会被算成「无主」，按设备统计时凭空消失。
+        legacy_dev = (cfg.get("baidu") or {}).get("legacy_device") or ""
+        if devices and legacy_dev not in devices:
+            break
+        targets.append((legacy_dev, f"{remote_root}/{day}", local_root / day))
 
     clips: list[Clip] = []
-    for day in sorted(days):
-        remote_day = f"{remote_root}/{day}"
+    for dev, remote_day, local_day in targets:
         try:
             items = pan.list_dir(remote_day)
         except Exception as e:
-            print(f"  [跳过] {remote_day}: {e}")
+            # errno=-9 = 目录不存在。回看窗口里昨天/前天没有目录很正常，不用刷屏
+            if "errno=-9" not in str(e):
+                print(f"  [跳过] {remote_day}: {e}")
             continue
 
-        local_day = local_root / day
         local_day.mkdir(parents=True, exist_ok=True)
+        tag = dev or "旧数据"
 
         for it in items:
             name = it.get("server_filename", "")
-            if not name.endswith(".aac"):
+            if not (name.endswith(".aac") or name.endswith(".txt")):
                 continue
             local_file = local_day / name
             if not local_file.exists():
-                print(f"  下载 {day}/{name} ...", end="", flush=True)
+                print(f"  下载 {tag}/{local_day.name}/{name} ...", end="", flush=True)
                 try:
                     pan.download(f"{remote_day}/{name}", str(local_file))
                     print(" ok")
                 except Exception as e:
                     print(f" 失败: {e}")
                     continue
+            if not name.endswith(".aac"):
+                continue
             c = parse_clip(local_file)
             if c:
+                c.device = dev
                 clips.append(c)
 
     return sorted(clips, key=lambda c: c.start)
 
 
-def load_cached(cache_dir: Path, clip_id: str) -> list[asr_mod.Segment] | None:
-    f = cache_dir / f"{clip_id}.json"
-    if not f.exists():
-        return None
-    try:
-        data = json.loads(f.read_text(encoding="utf-8"))
-        return [asr_mod.Segment(s["start"], s["end"], s["text"]) for s in data]
-    except Exception:
-        return None
+def load_cached(
+    cache_dir: Path, clip_id: str, device: str = ""
+) -> list[asr_mod.Segment] | None:
+    # 先找设备子目录，再回落到根目录（老版本的缓存都平铺在根目录）
+    candidates = [cache_dir / f"{clip_id}.json"]
+    if device:
+        candidates.insert(0, cache_dir / device / f"{clip_id}.json")
+
+    for f in candidates:
+        if not f.exists():
+            continue
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+            return [asr_mod.Segment(s["start"], s["end"], s["text"]) for s in data]
+        except Exception:
+            return None
+    return None
 
 
-def save_cached(cache_dir: Path, clip_id: str, segs: list[asr_mod.Segment]) -> None:
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    (cache_dir / f"{clip_id}.json").write_text(
+def save_cached(
+    cache_dir: Path, clip_id: str, segs: list[asr_mod.Segment], device: str = ""
+) -> None:
+    target = cache_dir / device if device else cache_dir
+    target.mkdir(parents=True, exist_ok=True)
+    (target / f"{clip_id}.json").write_text(
         json.dumps([s.__dict__ for s in segs], ensure_ascii=False, indent=1),
         encoding="utf-8",
     )
+
+
+def read_companion(clip: Clip) -> list[asr_mod.Segment] | None:
+    """
+    手机端转写完会把同名 .txt 一起传上来。
+    有它就直接用，不再调一次 ASR —— 同一段音频花两份钱没有意义。
+    空 txt 代表手机侧确认"这段没人说话"，也是有效结论。
+    """
+    f = clip.path.with_suffix(".txt")
+    if not f.exists():
+        return None
+    try:
+        txt = f.read_text(encoding="utf-8", errors="ignore").strip()
+    except Exception:
+        return None
+    if not txt:
+        return []
+    return [asr_mod.Segment(0.0, clip.seconds, txt)]
 
 
 def build_timeline(
     clips: list[Clip],
     transcriber,
     cache_dir: Path,
+    dropped_stats: dict | None = None,
 ) -> tuple[list[tuple[datetime, str]], int, int]:
     """
     返回 (时间线, 命中缓存数, 实际转写数)。
 
     转写结果按片段 id 落缓存，重跑不再调 API —— 否则每次调参都要重花钱。
+
+    逐句过一遍 [textclean]：折叠「嗯嗯嗯」、丢掉整句只有语气词的片段。
+    判废原因记在 dropped_stats 里，跑完打印一行，方便判断阈值是不是太狠。
     """
     lines: list[tuple[datetime, str]] = []
     hits = news = 0
+    stats = dropped_stats if dropped_stats is not None else {}
+    stats.setdefault("junk", 0)
+    stats.setdefault("by_reason", {})
 
     print(f"共 {len(clips)} 片")
     for i, clip in enumerate(clips, 1):
-        segs = load_cached(cache_dir, clip.clip_id)
+        segs = load_cached(cache_dir, clip.clip_id, clip.device)
         if segs is not None:
             hits += 1
         else:
-            print(f"  [{i}/{len(clips)}] {clip.clip_id} ...", end="", flush=True)
-            try:
-                segs = transcriber.transcribe(str(clip.path))
-            except Exception as e:
-                print(f" 失败: {e}")
-                continue
-            save_cached(cache_dir, clip.clip_id, segs)
-            news += 1
-            print(f" {len(segs)} 句" if segs else " 空")
+            segs = read_companion(clip)
+            if segs is not None:
+                save_cached(cache_dir, clip.clip_id, segs, clip.device)
+                hits += 1
+            else:
+                print(f"  [{i}/{len(clips)}] {clip.clip_id} ...", end="", flush=True)
+                try:
+                    segs = transcriber.transcribe(str(clip.path))
+                except Exception as e:
+                    print(f" 失败: {e}")
+                    continue
+                save_cached(cache_dir, clip.clip_id, segs, clip.device)
+                news += 1
+                print(f" {len(segs)} 句" if segs else " 空")
 
         for s in segs:
-            lines.append((clip.start + timedelta(seconds=s.start), s.text))
+            text = (s.text or "").strip()
+            if not text:
+                continue
+            reason = tc.junk_reason(text, clip.seconds)
+            if reason:
+                stats["junk"] += 1
+                key = reason.split("(")[0]
+                stats["by_reason"][key] = stats["by_reason"].get(key, 0) + 1
+                continue
+            lines.append((clip.start + timedelta(seconds=s.start), tc.clean(text)))
 
     if hits:
         print(f"复用缓存 {hits} 片，新转写 {news} 片")
@@ -245,21 +348,49 @@ def collapse_repeats(lines: list[tuple[datetime, str]], threshold: int = 3):
     return out
 
 
-def render_markdown(day: str, clips: list[Clip], lines: list[tuple[datetime, str]]) -> str:
+def render_markdown(
+    day: str,
+    clips: list[Clip],
+    lines: list[tuple[datetime, str]],
+    ai_summary: str | None = None,
+    ai_error: str = "",
+    estimated: bool = False,
+    device: str = "",
+) -> str:
     total = sum(c.seconds for c in clips)
     hours, rem = divmod(int(total), 3600)
     mins = rem // 60
+    # 不足 1 分钟时也要给出秒数，否则概览会显示「0 分」
+    if hours:
+        dur = f"{hours} 小时 {mins} 分"
+    elif mins:
+        dur = f"{mins} 分 {rem % 60} 秒"
+    else:
+        dur = f"{int(total)} 秒"
 
-    out = [f"# {day} 录音纪要", ""]
+    out = [f"# {day} 录音纪要" + (f"（{device}）" if device else ""), ""]
     out.append("## 一、概览")
     out.append("")
+    if device:
+        out.append(f"- 设备：{device}")
     out.append(f"- 片段数：{len(clips)}")
-    out.append(f"- 录音总时长：{hours} 小时 {mins} 分" if hours else f"- 录音总时长：{mins} 分")
+    out.append(f"- 录音总时长：{dur}{'（估算）' if estimated else ''}")
     if clips:
         out.append(f"- 时间范围：{clips[0].start:%H:%M:%S} ~ {clips[-1].start:%H:%M:%S}")
     out.append(f"- 有效语句：{len(lines)} 句")
     out.append("")
-    out.append("## 二、时间线")
+
+    out.append("## 二、AI 摘要")
+    out.append("")
+    if ai_summary:
+        out.append(ai_summary.strip())
+    elif ai_error:
+        out.append(f"（未生成：{ai_error}）")
+    else:
+        out.append("（未生成：内容太少或 llm.enabled=false）")
+    out.append("")
+
+    out.append("## 三、时间线")
     out.append("")
 
     last_hour = None
@@ -278,65 +409,277 @@ def render_markdown(day: str, clips: list[Clip], lines: list[tuple[datetime, str
     return "\n".join(out)
 
 
+def clip_time(clip_id: str) -> datetime | None:
+    """从 20261106_114547_1466 这样的片段名还原开始时间。"""
+    try:
+        p = clip_id.split("_")
+        return datetime.strptime(p[0] + p[1], "%Y%m%d%H%M%S")
+    except Exception:
+        return None
+
+
+def load_durations(work_dir: Path) -> dict[str, int]:
+    """data/durations.json：clip_id → 毫秒。音频删了也能保住真实时长。"""
+    f = work_dir / "durations.json"
+    if not f.exists():
+        return {}
+    try:
+        d = json.loads(f.read_text(encoding="utf-8"))
+        return {str(k): int(v) for k, v in d.items() if v}
+    except Exception:
+        # 半截 JSON 不能直接当空 dict：下一轮 save 会从 {} 重建，
+        # 把此前几百条真实时长一次性抹掉且无法恢复。备份后告警。
+        try:
+            f.replace(f.with_suffix(".json.corrupt"))
+            print("[pipeline] durations.json 解析失败，已备份为 .corrupt", flush=True)
+        except Exception:
+            pass
+        return {}
+
+
+def save_durations(work_dir: Path, clips: list[Clip]) -> None:
+    """把本轮的真实时长并进 durations.json（只增不减）。"""
+    if not clips:
+        return
+    d = load_durations(work_dir)
+    changed = False
+    for c in clips:
+        if c.duration_ms and d.get(c.clip_id) != c.duration_ms:
+            d[c.clip_id] = c.duration_ms
+            changed = True
+    if not changed:
+        return
+    f = work_dir / "durations.json"
+    tmp = f.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(d, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    tmp.replace(f)          # 原子替换，避免并发读到半截 JSON
+
+
+def collect_cached(
+    cache_dir: Path, device: str | None = None
+) -> tuple[list[Clip], list[tuple[datetime, str]]]:
+    """只读 data/transcripts/*.json 重建 clips 与时间线，不碰音频。
+
+    音频传完就删、或换机器只剩缓存时，靠这个仍能重新生成 Markdown。
+    时长优先取 data/durations.json 的真实值，缺失才用「最后一句 end」估算。
+
+    缓存按设备分子目录（data/transcripts/<设备>/）：
+        device=None     读全部（含老版本平铺在根目录的）
+        device=""       只读根目录（老缓存，没有设备信息）
+        device="主力机"  只读该设备目录
+    """
+    known = load_durations(cache_dir.parent)
+    if device is None:
+        files = sorted(cache_dir.rglob("*.json"))
+    else:
+        files = sorted((cache_dir / device).glob("*.json")) if device else sorted(
+            cache_dir.glob("*.json")
+        )
+
+    clips: list[Clip] = []
+    lines: list[tuple[datetime, str]] = []
+    for f in files:
+        dev = "" if f.parent == cache_dir else f.parent.name
+        if device is not None and dev != device:
+            continue
+        start = clip_time(f.stem)
+        if not start:
+            continue
+        try:
+            segs = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(segs, list):
+            continue
+        end_max = 0.0
+        parsed: list[tuple[float, str]] = []
+        for s in segs:
+            try:
+                st = float(s.get("start", 0))
+                en = float(s.get("end", 0))
+            except Exception:
+                continue
+            end_max = max(end_max, en)
+            t = (s.get("text") or "").strip()
+            if t:
+                parsed.append((st, t))
+        dur = known.get(f.stem) or int(end_max * 1000)
+        # 和 build_timeline 用同一套清洗/判废，否则「从缓存重建」会跟正常跑批对不上
+        for st, t in parsed:
+            if tc.junk_reason(t, dur / 1000.0):
+                continue
+            lines.append((start + timedelta(seconds=st), tc.clean(t)))
+        clips.append(Clip(path=f, clip_id=f.stem, start=start, duration_ms=dur, device=dev))
+
+    clips.sort(key=lambda c: c.start)
+    lines.sort(key=lambda x: x[0])
+    return clips, lines
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--local", help="处理本地目录")
     ap.add_argument("--pan", action="store_true", help="从百度网盘拉取")
+    ap.add_argument("--from-cache", action="store_true",
+                    help="只用 data/transcripts 缓存重建 Markdown（不转写、不需音频）")
     ap.add_argument("--date", help="只处理某一天，格式 2026-11-06")
+    ap.add_argument("--devices", help="只处理这些设备，逗号分隔，如 主力机,备用机")
     ap.add_argument("--config", default=str(HERE / "config.json"))
     ap.add_argument("--limit", type=int, default=0, help="只处理前 N 片，用于试跑")
+    ap.add_argument("--no-publish", action="store_true",
+                    help="只出本地结果，不回写网盘（试跑/部分数据时用，避免手机读到残缺摘要）")
     args = ap.parse_args()
+    dev_filter = [d.strip() for d in (args.devices or "").split(",") if d.strip()]
 
     cfg = load_config(Path(args.config))
     work_dir = Path(cfg["work_dir"]).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     out_dir = Path(cfg["output_dir"]).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = work_dir / "transcripts"
+    estimated = False
 
-    if args.local:
-        clips = collect_local(args.local)
-    elif args.pan:
-        clips = collect_pan(cfg, work_dir, args.date)
+    if args.from_cache:
+        clips, _ = collect_cached(cache_dir)
+        if not clips:
+            print(f"{cache_dir} 里没有可用缓存")
+            return 1
+        estimated = not (work_dir / "durations.json").exists()
+        print(f"从缓存重建：{len(clips)} 片"
+              f"{'（时长按转写末尾估算）' if estimated else '（时长取自 durations.json）'}")
+        transcriber = None
     else:
-        ap.error("需要 --local <目录> 或 --pan")
+        if args.local:
+            clips = collect_local(args.local)
+        elif args.pan:
+            clips = collect_pan(cfg, work_dir, args.date, dev_filter or None)
+        else:
+            ap.error("需要 --local <目录>、--pan 或 --from-cache")
 
-    if not clips:
-        print("没有找到可处理的录音片段")
+        if not clips:
+            print("没有找到可处理的录音片段")
+            return 1
+
+        if args.limit:
+            clips = clips[: args.limit]
+
+        print(f"共 {len(clips)} 片，总时长 {sum(c.seconds for c in clips)/60:.1f} 分钟")
+
+        transcriber = asr_mod.build(cfg["asr"])
+
+    # 按设备分组：两台手机同时录同一个房间，合并统计会把同一段话算两遍，
+    # 而且回写时只能有一份 _摘要，谁后写谁覆盖 —— 所以从解析到回写全程分开。
+    groups: dict[str, list[Clip]] = {}
+    for c in clips:
+        groups.setdefault(c.device, []).append(c)
+    if dev_filter:
+        groups = {k: v for k, v in groups.items() if k in dev_filter}
+    if not groups:
+        print("没有匹配的设备")
         return 1
 
-    if args.limit:
-        clips = clips[: args.limit]
+    multi = len(groups) > 1
 
-    print(f"共 {len(clips)} 片，总时长 {sum(c.seconds for c in clips)/60:.1f} 分钟")
+    for dev in sorted(groups):
+        dev_clips = groups[dev]
+        tag = dev or "（未分设备）"
+        if multi:
+            print(f"\n===== {tag}：{len(dev_clips)} 片 =====")
 
-    cache_dir = work_dir / "transcripts"
-    transcriber = asr_mod.build(cfg["asr"])
-    lines, hits, news = build_timeline(clips, transcriber, cache_dir)
+        timed_stats: dict = {}
+        if args.from_cache:
+            _, lines = collect_cached(cache_dir, device=dev)
+        else:
+            lines, _hits, _news = build_timeline(
+                dev_clips, transcriber, cache_dir, timed_stats
+            )
+            save_durations(work_dir, dev_clips)   # 留住真实时长，日后 --from-cache 不失真
+        if timed_stats.get("junk"):
+            detail = "、".join(f"{k} {v}" for k, v in timed_stats["by_reason"].items())
+            print(f"已丢弃无内容片段 {timed_stats['junk']} 句（{detail}）")
 
-    raw_count = len(lines)
-    lines = [(ts, normalize(t)) for ts, t in lines]
-    lines = [(ts, t) for ts, t in lines if not is_punct_only(t)]
-    lines = collapse_repeats(lines)
-    if raw_count != len(lines):
-        print(f"去除重复幻觉 {raw_count - len(lines)} 条")
+        raw_count = len(lines)
+        lines = [(ts, normalize(t)) for ts, t in lines]
+        lines = [(ts, t) for ts, t in lines if t and not is_punct_only(t)]
+        lines = collapse_repeats(lines)
+        if raw_count != len(lines):
+            print(f"去除重复幻觉 {raw_count - len(lines)} 条")
 
-    dropped = getattr(transcriber, "dropped", [])
-    if dropped:
-        print(f"\n已过滤 {len(dropped)} 条幻觉/噪声：")
-        for reason, snippet in dropped[:12]:
-            print(f"   [{reason}] {snippet}")
+        dropped = getattr(transcriber, "dropped", [])
+        if dropped:
+            print(f"\n已过滤 {len(dropped)} 条幻觉/噪声：")
+            for reason, snippet in dropped[:12]:
+                print(f"   [{reason}] {snippet}")
 
-    # 按天拆分输出
-    by_day: dict[str, list] = {}
-    for ts, text in lines:
-        by_day.setdefault(ts.strftime("%Y-%m-%d"), []).append((ts, text))
+        # 按天拆分输出
+        by_day: dict[str, list] = {}
+        for ts, text in lines:
+            by_day.setdefault(ts.strftime("%Y-%m-%d"), []).append((ts, text))
+        if not by_day:
+            print(f"{tag} 没有有效语句，跳过")
+            continue
 
-    for day, day_lines in sorted(by_day.items()):
-        day_clips = [c for c in clips if c.start.strftime("%Y-%m-%d") == day]
-        md = render_markdown(day, day_clips, day_lines)
-        target = out_dir / f"{day}.md"
-        target.write_text(md, encoding="utf-8")
-        print(f"\n已生成 {target}")
+        for day, day_lines in sorted(by_day.items()):
+            day_clips = [c for c in dev_clips if c.start.strftime("%Y-%m-%d") == day]
+            # AI 摘要：stamp=0 表示每次跑批都重算（内容可能变），失败不阻塞产出
+            ai_summary = summary.daily(day, day_lines, 0, device=dev)
+            ai_error = "" if ai_summary else (llm.last_error() or "")
+            if ai_summary:
+                print(f"{day} AI 摘要：{len(ai_summary)} 字")
+            else:
+                print(f"{day} AI 摘要未生成：{ai_error or '内容太少'}")
+            md = render_markdown(
+                day, day_clips, day_lines, ai_summary, ai_error, estimated, device=dev
+            )
+            target = out_dir / (f"{day}_{dev}.md" if multi else f"{day}.md")
+            target.write_text(md, encoding="utf-8")
+            print(f"\n已生成 {target}")
+
+            payload = None
+            # 回写网盘供 App 读取：失败只提示，不影响本地文件
+            if args.no_publish:
+                print("（--no-publish：跳过网盘回写）")
+            else:
+                try:
+                    hours = publish_mod.load_hours(day, work_dir / "hourly", dev)
+                    payload = publish_mod.build_payload(
+                        day,
+                        day_clips,
+                        day_lines,
+                        ai_summary,
+                        hours,
+                        llm.model_in_use("daily"),
+                        device=dev,
+                    )
+                    remote = publish_mod.publish(cfg, day, payload, md, device=dev)
+                    if remote.get("json"):
+                        print(f"已回写网盘：{remote['json']}"
+                              f"（{len(payload['timeline'])} 条时间线"
+                              f"{'，含 ' + str(len(hours)) + ' 个小时概要' if hours else ''}）")
+                except Exception as e:                       # 网盘问题不该让跑批失败
+                    print(f"回写网盘失败（本地结果不受影响）：{type(e).__name__} {e}")
+
+            # 落库：成稿 + 结构化 payload 一起存，日后换机器/清缓存都能查回原文
+            try:
+                db_mod.upsert_report(
+                    day, dev, md, payload, ai_summary or "",
+                    len(day_clips), sum(c.seconds for c in day_clips), len(day_lines),
+                    db_path=work_dir / "alwaysrec.db",
+                )
+                print(f"已写入留档库：{day}{' · ' + dev if dev else ''}")
+            except Exception as e:
+                print(f"写库失败（本地文件不受影响）：{type(e).__name__} {e}")
+
+    # 收尾：把 data/ 下所有转写缓存与成稿并进库（幂等），并留一份当日快照
+    try:
+        r = db_mod.import_disk(work_dir, out_dir, db_path=work_dir / "alwaysrec.db")
+        print(f"\n留档库同步：{r['clips']} 片 / {r['segments']} 句"
+              f"（判废 {r.get('junk', 0)}）/ {r['reports']} 份日报")
+        b = db_mod.backup(db_path=work_dir / "alwaysrec.db")
+        if b:
+            print(f"库快照：{b}")
+    except Exception as e:
+        print(f"留档库同步失败（不影响本次产出）：{type(e).__name__} {e}")
 
     return 0
 

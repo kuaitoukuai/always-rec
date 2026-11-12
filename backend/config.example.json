@@ -1,10 +1,41 @@
 {
   "baidu": {
     "cookie_file": "REPLACE_ME/path/to/baidu_cookies.json",
-    "remote_dir": "/录音记录"
+    "remote_dir": "/录音记录",
+    "publish_summaries": true,
+    "legacy_device": "主力机"
   },
   "asr": {
-    "backend": "dashscope",
+    "backend": "baidu",
+    "baidu": {
+      "app_id": "REPLACE_ME",
+      "api_key": "REPLACE_ME",
+      "secret_key": "REPLACE_ME",
+      "dev_pid": 1537,
+      "cuid": "alwaysrec-backend",
+      "chunk_seconds": 58,
+      "qps": 5,
+      "timeout": 60
+    },
+    "tencent": {
+      "app_id": "REPLACE_ME",
+      "secret_id": "REPLACE_ME",
+      "secret_key": "REPLACE_ME",
+      "engine_model_type": "16k_zh",
+      "fallback_engine": "16k_zh",
+      "voice_format": 1,
+      "needvad": 1,
+      "send_speed": 3.0,
+      "timeout": 120
+    },
+    "groq": {
+      "api_key": "REPLACE_ME",
+      "model": "whisper-large-v3-turbo",
+      "language": "zh",
+      "proxy": "",
+      "prompt": "",
+      "timeout": 120
+    },
     "api_key": "sk-REPLACE_ME",
     "model": "qwen3-asr-flash",
     "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -17,10 +48,36 @@
     "initial_prompt": ""
   },
   "llm": {
-    "enabled": false,
-    "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    "api_key_env": "DASHSCOPE_API_KEY",
-    "model": "qwen-plus"
+    "enabled": true,
+    "backends": [
+      {
+        "name": "deepseek",
+        "base_url": "https://api.deepseek.com",
+        "model": "deepseek-flash",
+        "api_key": "REPLACE_ME",
+        "thinking": {
+          "type": "disabled"
+        },
+        "max_tokens": 1200,
+        "timeout": 120
+      },
+      {
+        "name": "groq-qwen",
+        "base_url": "https://api.groq.com/openai/v1",
+        "model": "qwen/qwen3.8-27b",
+        "api_key": "REPLACE_ME",
+        "proxy": "http://127.0.0.1:7897",
+        "max_tokens": 800,
+        "timeout": 120
+      },
+      {
+        "name": "dashscope",
+        "enabled": false,
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "model": "qwen-plus",
+        "api_key_env": "DASHSCOPE_API_KEY"
+      }
+    ]
   },
   "output_dir": "./output",
   "work_dir": "./data",

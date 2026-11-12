@@ -3,7 +3,16 @@ Flask>=3.0
 requests>=2.31
 zhconv>=1.4
 
-# 可选：仅在使用 asr.backend = "local" 时需要
+# 腾讯实时语音识别（WebSocket）需要；百度/阿里后端用不到，但装上无副作用
+websocket-client>=1.6
+
+# 两处都必需，不是可选：
+#   1) 云端 ASR 只吃 PCM —— 要先把 ADTS AAC 解码重采样成
+#      16kHz / 16bit / 单声道（asr.py::BaiduShortASR.decode_pcm）
+#   2) 看板读 AAC 容器时长（没有它就显示 0 分钟）
+av>=14
+
+# numpy 是 av 的传递依赖，会自动安装；解码路径也会用到。
+# 下面两项仅当 asr.backend = "local"（本地模型）时才需要：
 # faster-whisper>=1.0
 # numpy>=1.24
-# av>=14
