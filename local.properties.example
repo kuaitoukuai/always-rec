@@ -1,0 +1,32 @@
+﻿# 本机私有配置（不要提交、不要外发）
+# 复制成 local.properties 后填入真实值，构建时注入 BuildConfig
+sdk.dir=D:/tools/android-sdk
+
+# 百度网盘（上传音频、读回电脑解析结果）
+baidu.bduss=
+baidu.stoken=
+baidu.bdstoken=
+
+# 百度智能云短语音识别（手机端自己转写）
+# 控制台 → 语音技术 → 应用管理，取 AppID / API Key / Secret Key
+baidu.asr.appid=
+baidu.asr.api_key=
+baidu.asr.secret_key=
+
+# DeepSeek（手机端生成概要）
+deepseek.key=
+deepseek.model=deepseek-flash
+
+# 阿里云百炼（已欠费，仅作遗留兼容，可不填）
+dashscope.key=
+
+# 腾讯云实时语音识别（0.4.0 起手机端默认引擎）
+# 控制台 → 访问管理 → API 密钥管理；SecretKey 仅创建时可见
+tencent.asr.appid=
+tencent.asr.secret_id=
+tencent.asr.secret_key=
+
+# Groq Whisper（实验性，需境外代理；国内直连会 403）
+# 代理填 host:port，例如 192.168.1.5:7897；也可以在 App 设置页里填
+groq.key=
+groq.proxy=

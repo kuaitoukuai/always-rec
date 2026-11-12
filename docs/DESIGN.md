@@ -185,8 +185,9 @@
 
 诚实列出，供审查参考：
 
-1. **`LocalConfig.kt` 里存凭据** —— 应该改成从 `local.properties` 注入到 BuildConfig，
-   目前是为了「改一个文件就能跑」的便利性牺牲了安全性
+1. **凭据进 APK** —— 已改为从 `local.properties` 注入 BuildConfig，`LocalConfig.kt` 只读取；
+   但反编译仍能提取，这是为了「改一个文件就能跑」的便利性牺牲了安全性。
+   对外发布前必须改成运行时输入 + EncryptedSharedPreferences（见 EVALUATION.md P0-1）
 2. **`SummaryActivity` 用程序化 UI** —— 没有用 XML 布局，改动成本高
 3. **`server.py` 单文件 500 行** —— 同步、摘要、页面混在一起，应该拆分
 4. **没有单元测试** —— 全靠真机验证，回归成本高
