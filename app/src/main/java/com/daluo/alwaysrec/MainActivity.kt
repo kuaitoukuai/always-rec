@@ -20,6 +20,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var statusView: TextView
     private lateinit var queueView: TextView
+    private lateinit var engineView: TextView
     private lateinit var mainBtn: Button
 
     private val permLauncher =
@@ -29,6 +30,10 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(buildUi())
 
+        // 覆盖安装会保留 SharedPreferences：旧版存的是"腾讯"，光改默认值不生效。
+        // 这里做一次性迁移，把还停在腾讯的选择切到百度（只做一次）。
+        AsrSettings.migrateDefault(this)
+
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 RecorderService.state.collect { render(it) }
@@ -37,12 +42,31 @@ class MainActivity : AppCompatActivity() {
 
         askPermissions()
         UploadWorker.schedule(this)
+        // 每次打开 App 补一次转写：WiFi 约束下任务会排队，
+        // 有时候昨天的片段等到今天才连上 WiFi，靠这一下捡回来
+        TranscribeWorker.enqueue(this)
     }
 
     override fun onResume() {
         super.onResume()
         refreshQueue()
+        refreshEngine()
         render(RecorderService.state.value)
+        // 从设置页回来时补排一次：首次安装没填凭据时任务会直接成功结束，
+        // 填完 Key 不补排的话，已录片段要等下一次封片才转写。
+        TranscribeWorker.enqueue(this)
+    }
+
+    /** 从设置页返回时刷新，让用户一眼看到当前真正在用哪个 API。 */
+    private fun refreshEngine() {
+        if (!::engineView.isInitialized) return
+        val e = LocalAsr.current(this)
+        engineView.text = if (e == null) {
+            "识别引擎：未配置（点下方「识别引擎设置」填写凭据）"
+        } else {
+            "识别引擎：${e.label}" +
+                if (AsrSettings.isFallback(this)) "（已自动回落）" else ""
+        }
     }
 
     private fun askPermissions() {
@@ -82,6 +106,14 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#111111"))
         })
 
+        // 两台手机装同一个包，靠这一行确认当前是哪台、数据会传到哪个目录
+        root.addView(TextView(this).apply {
+            text = "设备：${DeviceInfo.label(this@MainActivity)} · ${DeviceInfo.model()}"
+            textSize = 12f
+            setTextColor(Color.parseColor("#9AA0A8"))
+            setPadding(0, (4 * resources.displayMetrics.density).toInt(), 0, 0)
+        })
+
         statusView = TextView(this).apply {
             text = "已停止"
             textSize = 15f
@@ -97,6 +129,14 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, pad)
         }
         root.addView(queueView)
+
+        engineView = TextView(this).apply {
+            text = "识别引擎：加载中"
+            textSize = 13f
+            setTextColor(Color.parseColor("#3468E8"))
+            setPadding(0, 0, 0, pad)
+        }
+        root.addView(engineView)
 
         mainBtn = Button(this).apply {
             text = "开始录音"
@@ -153,6 +193,16 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 startActivity(
                     android.content.Intent(this@MainActivity, SummaryActivity::class.java),
+                )
+            }
+        })
+
+        root.addView(Button(this).apply {
+            text = "识别引擎设置（默认：百度短语音）"
+            isAllCaps = false
+            setOnClickListener {
+                startActivity(
+                    android.content.Intent(this@MainActivity, SettingsActivity::class.java),
                 )
             }
         })

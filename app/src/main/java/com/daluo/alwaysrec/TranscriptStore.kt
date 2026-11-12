@@ -23,6 +23,7 @@ class TranscriptStore(context: Context) {
 
     private val dir = File(context.filesDir, "transcripts").apply { mkdirs() }
     private val summaryDir = File(context.filesDir, "summary").apply { mkdirs() }
+    private val remoteDir = File(context.filesDir, "remote").apply { mkdirs() }
 
     private val idTime = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
 
@@ -85,6 +86,30 @@ class TranscriptStore(context: Context) {
             ?.maxOfOrNull { it.lastModified() } ?: 0L
         return latest > s.lastModified()
     }
+
+    // ---- 电脑（后端）回写的结果 ----
+
+    /**
+     * 后端经网盘回写的 JSON，原样缓存一份。
+     * 有它就以它为准：手机上没转写（比如额度用尽）也能看到完整纪要。
+     */
+    fun saveRemote(day: String, json: String) {
+        runCatching { File(remoteDir, "$day.json").writeText(json, Charsets.UTF_8) }
+    }
+
+    fun loadRemote(day: String): String? =
+        File(remoteDir, "$day.json").takeIf { it.exists() }?.readText(Charsets.UTF_8)
+
+    /** 上次同步的时间戳（毫秒），没同步过返回 0。 */
+    fun remoteModified(day: String): Long =
+        File(remoteDir, "$day.json").takeIf { it.exists() }?.lastModified() ?: 0L
+
+    /** 有本地转写但没有电脑结果的日期，也列出来，方便翻看旧日期。 */
+    fun remoteDays(): List<String> =
+        remoteDir.listFiles { f -> f.name.endsWith(".json") }
+            ?.map { it.name.removeSuffix(".json") }
+            ?.sortedDescending()
+            ?: emptyList()
 
     /** 某天已转写的片段数（含空结果，空也是一种"确认没人说话"的结论）。 */
     fun parsedCount(day: String): Int =

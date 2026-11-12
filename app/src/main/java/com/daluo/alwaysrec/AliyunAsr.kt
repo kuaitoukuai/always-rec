@@ -36,7 +36,7 @@ object AliyunAsr {
     private val JSON = "application/json; charset=utf-8".toMediaType()
 
     /** 转写结果。ok 表示调用成功（即使内容为空），text 为 null 表示确认没有有效内容。 */
-    data class AsrResult(val ok: Boolean, val text: String?)
+    data class AsrResult(val ok: Boolean, val text: String?, val note: String = "")
 
     /** 转写单个 aac 片段。 */
     suspend fun transcribe(audio: File, apiKey: String): AsrResult = withContext(Dispatchers.IO) {
@@ -73,8 +73,11 @@ object AliyunAsr {
                 .build()
 
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use AsrResult(false, null)
-                val body = resp.body?.string() ?: return@use AsrResult(false, null)
+                if (!resp.isSuccessful) {
+                    val hint = if (resp.code == 400 || resp.code == 402) "（可能是欠费/额度耗尽）" else ""
+                    return@use AsrResult(false, null, "阿里 ASR HTTP ${resp.code}$hint")
+                }
+                val body = resp.body?.string() ?: return@use AsrResult(false, null, "阿里 ASR 空响应")
                 val text = JSONObject(body)
                     .getJSONArray("choices")
                     .getJSONObject(0)
@@ -84,7 +87,7 @@ object AliyunAsr {
                 // 调用成功，但内容为空或全是噪声 → ok=true, text=null
                 if (text.isEmpty() || isJunk(text)) AsrResult(true, null) else AsrResult(true, text)
             }
-        }.getOrDefault(AsrResult(false, null))
+        }.getOrElse { AsrResult(false, null, "阿里 ASR 异常 ${it.javaClass.simpleName}: ${it.message}") }
     }
 
     /**
@@ -139,9 +142,11 @@ object AliyunAsr {
             }.getOrNull()
         }
 
+    // 只保留整句级的字幕组结尾语。"订阅 / 转发 / 打赏" 是正常业务用词
+    // （本项目场景就是讨论公众号推文），含在词表里会把真实对话整段误杀。
     private val HALLUCINATIONS = listOf(
-        "请不吝点赞", "订阅", "转发", "打赏", "明镜", "点点栏目",
-        "字幕由", "字幕组", "感谢观看", "谢谢观看", "未完待续", "Amara",
+        "请不吝点赞", "明镜与点点栏目", "点点栏目", "字幕由", "字幕组",
+        "字幕志愿者", "感谢观看", "谢谢观看", "未完待续", "Amara",
     )
 
     /**
@@ -155,8 +160,16 @@ object AliyunAsr {
         "silence", "music", "applause", "breath", "breathing", "sneeze",
     )
 
-    private fun hallucinationReason(text: String): String? =
-        HALLUCINATIONS.firstOrNull { text.contains(it) }
+    /**
+     * 幻觉判定必须是「整段几乎就是这句」，不能用 contains。
+     * 否则一句「这个月公众号订阅数多少」会被判成幻觉，整段转写被丢掉。
+     */
+    private fun hallucinationReason(text: String): String? {
+        val t = text.trim()
+        return HALLUCINATIONS.firstOrNull { phrase ->
+            t == phrase || (t.startsWith(phrase) && t.length <= phrase.length + 4)
+        }
+    }
 
     /** 判断一段转写是否没有实际信息。 */
     fun isJunk(text: String): Boolean {

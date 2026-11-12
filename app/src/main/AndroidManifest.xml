@@ -34,6 +34,12 @@
             android:label="今日记录"
             android:parentActivityName=".MainActivity" />
 
+        <activity
+            android:name=".SettingsActivity"
+            android:exported="false"
+            android:label="识别引擎设置"
+            android:parentActivityName=".MainActivity" />
+
         <!-- foregroundServiceType 必须声明 microphone，否则 Android 14+ 会抛
              MissingForegroundServiceTypeException -->
         <service

@@ -19,16 +19,34 @@ import kotlin.math.sqrt
 data class RecConfig(
     val sampleRate: Int = 16_000,
     val frameMs: Int = 20,
-    /** AAC-LC 码率。32kbps 单声道对语音足够，约 14MB/小时。 */
-    val bitRate: Int = 32_000,
-    /** 预缓冲时长：VAD 触发时把这段时间一起写出去，避免切掉话头。 */
-    val prerollMs: Int = 8_000,
+    /**
+     * AAC-LC 码率。64kbps 对 16k 单声道语音基本透明，约 28MB/小时。
+     *
+     * 2026-11-12 用 179 个真实片段实测：32kbps 的编码失真折合 SNR 21.5dB，
+     * 而同一批录音的环境信噪比只有 8dB —— 编码噪声比环境噪声低 13dB，
+     * 提到 64kbps 只把总信噪比从 7.81dB 抬到 7.99dB。所以这一步**不是**为了
+     * 提升准确率（提升小到测不出来），纯粹是因为代价只有每天 11MB，不留短板。
+     * 真正的瓶颈是远场噪声和 VAD 误触发，见 prerollMs 的注释。
+     */
+    val bitRate: Int = 64_000,
+    /**
+     * 预缓冲时长：VAD 触发时把这段时间一起写出去，避免切掉话头。
+     *
+     * 原来给 8 秒是怕切掉话头，但实测 288 个片段里 91 个 ASR 返回空结果、
+     * 71 个只剩语气词：一次咳嗽触发就带出 8 秒静音，转写只能对着噪声硬猜。
+     * 起录判据是 onsetMs 人声，8 秒纯属浪费，压到 2 秒足够盖住话头。
+     */
+    val prerollMs: Int = 2_000,
     /** 连续检测到这么多人声才真正起录，用来抵抗关门、碰撞这类瞬时噪声。 */
-    val onsetMs: Int = 60,
+    val onsetMs: Int = 120,
     /** 静音持续这么久才封片，避免一句话被切成碎片。 */
-    val hangoverMs: Int = 5_000,
-    /** 单片最长时长，兜底防止一个人连续说 3 小时生成一个巨大文件。 */
-    val maxSegmentMs: Int = 300_000,
+    val hangoverMs: Int = 2_500,
+    /**
+     * 单片上限。55 秒是为了对上百度短语音识别的单次 60 秒上限 ——
+     * 提前封片就不用切片，一段话只调一次接口，文字也出得更快。
+     * 真遇到超长的（老版本录的 2 分钟片段），BaiduAsr.split 会兜底切开。
+     */
+    val maxSegmentMs: Int = 55_000,
     /** 短于这个时长的碎片直接丢弃，多半是噪声误触发。 */
     val minSegmentMs: Int = 1_000,
     /**
@@ -94,6 +112,9 @@ class PcmRing(private val capacity: Int) {
     fun drainTo(sink: (ByteArray) -> Unit) {
         while (frames.isNotEmpty()) sink(frames.removeFirst())
     }
+
+    /** 清空预缓冲。用于「说满上限被硬切」的情况，否则这 8 秒会被下一段再录一遍。 */
+    fun clear() = frames.clear()
 }
 
 /**
@@ -270,7 +291,7 @@ class SegmentEngine(
 
         val tooLong = totalFrames.toLong() * cfg.frameMs >= cfg.maxSegmentMs
         val hungOver = cfg.vadEnabled && silenceFrames.toLong() * cfg.frameMs >= cfg.hangoverMs
-        if (tooLong || hungOver) close()
+        if (tooLong || hungOver) close(byLength = tooLong)
     }
 
     /** 服务停止时调用，把当前未写完的片段正常收尾。 */
@@ -294,25 +315,41 @@ class SegmentEngine(
         encoder = enc
         file = f
         segmentId = id
-        startedAt = System.currentTimeMillis()
         voiceFrames = 0
         silenceFrames = 0
         totalFrames = 0
 
-        // 把预缓冲整段先写进去，补回话头
+        // 把预缓冲整段先写进去，补回话头。
+        // 注意时间戳要往回扣：这 8 秒音频是在触发之前录的，
+        // 如果直接用"现在"当开始时间，整条时间线会系统性偏晚最多 8 秒。
+        val openedAt = System.currentTimeMillis()
+        var preFrames = 0L
         ring.drainTo {
             enc.write(it, it.size)
             totalFrames++
+            preFrames++
         }
+        startedAt = openedAt - preFrames * cfg.frameMs
+
         onState(RecordingState(true, id, 0))
     }
 
-    private fun close() {
+    /**
+     * 封片。
+     *
+     * byLength=true 表示是「说满 55 秒被硬切」而不是「说完停顿了」。
+     * 这两种情况的预缓冲处理不一样：停顿封片时，下一段要把前 8 秒补回去（避免切掉话头）；
+     * 硬切时那 8 秒还留在 ring 里，如果不清理，下一段会把同样的话再录一遍，
+     * 转写出来就是重复句 —— 55 秒上限下每分钟都会发生一次。
+     */
+    private fun close(byLength: Boolean = false) {
         val enc = encoder ?: return
         val f = file
         val id = segmentId
         val durationMs = totalFrames.toLong() * cfg.frameMs
         val written = enc.bytesWritten
+
+        if (byLength) ring.clear()
 
         encoder = null
         file = null
