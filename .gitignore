@@ -42,3 +42,30 @@ test_rec.aac
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# adb / uiautomator 调试产物（根目录）
+/*.xml
+
+# ===== 开源仓库排除项 =====
+# WorkBuddy 本地工作区：记忆、日志、截图、临时数据，与项目源码无关
+.workbuddy/
+
+# Kotlin 编译缓存
+.kotlin/
+
+# 真实录音评测样本与评测结果 —— 含真实对话原文，绝对不入库
+backend/eval_samples/
+backend/eval_results/
+
+# 数据大屏产物：由 build_dashboard.py 从 alwaysrec.db 生成，内嵌当天真实转写与设备名
+/全天录音数据大屏.html
+/全天录音数据大屏.json
+
+# 一次性生成的分析报告（正文含真实对话片段），结论已整理进 docs/ASR-BENCHMARK.md
+/ASR三引擎对比评测报告.html
+/对抗性审查报告.html
+
+# 打包/归档产物
+*.tar
+*.tar.gz
+*.zip

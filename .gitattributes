@@ -1,0 +1,20 @@
+# 统一换行：文本入库一律 LF，Windows 侧由 core.autocrlf 负责检出
+* text=auto
+
+# 明确声明二进制，避免被当作文本做换行转换而损坏
+*.png    binary
+*.jpg    binary
+*.jpeg   binary
+*.gif    binary
+*.apk    binary
+*.aab    binary
+*.jar    binary
+*.db     binary
+*.aac    binary
+*.wav    binary
+*.mp3    binary
+*.m4a    binary
+
+# Windows 脚本保持 CRLF
+*.bat    text eol=crlf
+*.cmd    text eol=crlf
