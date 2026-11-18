@@ -67,7 +67,7 @@ class SettingsActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#111111"))
         })
         root.addView(TextView(this).apply {
-            text = "默认百度短语音（免费额度够用）。切换后立即对新片段生效，"
+            text = "默认豆包·网页版（流式，凭据已内置；失败自动回落百度）。切换后立即对新片段生效，"
             textSize = 12f
             setTextColor(Color.parseColor("#8A90A0"))
             setPadding(0, 6, 0, pad)
@@ -169,6 +169,83 @@ class SettingsActivity : AppCompatActivity() {
             setPadding(0, 10, 0, 0)
         })
 
+        // ---- 运行与维护（从首页移过来，首页只留核心操作）----
+        root.addView(TextView(this).apply {
+            text = "运行与维护"
+            textSize = 16f
+            setTextColor(Color.parseColor("#111111"))
+            setPadding(0, pad, 0, 6)
+        })
+        root.addView(TextView(this).apply {
+            text = "当前机型：${RomHelper.romName()}\n" +
+                "国产 ROM 必须手动放行，否则录音会在几十分钟后被系统杀掉：\n" +
+                "① 允许自启动 / 后台运行　② 电池优化选「无限制」　③ 最近任务加锁"
+            textSize = 12f
+            setTextColor(Color.parseColor("#8A90A0"))
+            setPadding(0, 0, 0, 6)
+        })
+        root.addView(Button(this).apply {
+            text = "打开自启动设置"
+            isAllCaps = false
+            setOnClickListener { RomHelper.openAutoStart(this@SettingsActivity) }
+        })
+        root.addView(Button(this).apply {
+            text = "关闭电池优化"
+            isAllCaps = false
+            setOnClickListener { RomHelper.requestIgnoreBatteryOptimization(this@SettingsActivity) }
+        })
+        root.addView(android.widget.CheckBox(this).apply {
+            text = "本机转写（0.6.0 起默认关闭）"
+            isChecked = AsrSettings.phoneTranscribeEnabled(this@SettingsActivity)
+            setOnCheckedChangeListener { _, v ->
+                AsrSettings.setPhoneTranscribeEnabled(this@SettingsActivity, v)
+                // 打开就把已录的补排一遍；关闭只是不再转，已归档的音频不受影响
+                if (v) TranscribeWorker.enqueue(this@SettingsActivity)
+            }
+        })
+        root.addView(TextView(this).apply {
+            text = "手机只负责录和传时最省电、也最不容易因为引擎故障拖停上传；" +
+                "文字可以在电脑上解析，或在需要时再打开这里。"
+            textSize = 12f
+            setTextColor(Color.parseColor("#8A90A0"))
+            setPadding(0, 0, 0, 6)
+        })
+        // 转人工的片段：换引擎之后要能一键放回队列，否则用户只能手动删 JSON
+        val stuck = TranscriptionRetry.failedCount(this)
+        if (stuck > 0) {
+            root.addView(TextView(this).apply {
+                text = "有 $stuck 段转写连续失败，已停止自动重试（transcripts/_failed）。" +
+                    "多半是引擎欠费/失效或文件损坏；换到可用引擎后点下面的按钮重新排队。"
+                textSize = 12f
+                setTextColor(Color.parseColor("#D9534F"))
+                setPadding(0, 0, 0, 6)
+            })
+            root.addView(Button(this).apply {
+                text = "重新排队这 $stuck 段"
+                isAllCaps = false
+                setOnClickListener {
+                    val n = TranscriptionRetry.retryAllAbandoned(this@SettingsActivity)
+                    if (AsrSettings.phoneTranscribeEnabled(this@SettingsActivity)) {
+                        TranscribeWorker.enqueue(this@SettingsActivity)
+                    }
+                    lastResult = "已把 $n 段放回转写队列，连上 WiFi 后会自动重试。"
+                    refresh()
+                }
+            })
+        }
+        root.addView(Button(this).apply {
+            text = "立即上传"
+            isAllCaps = false
+            setOnClickListener {
+                UploadWorker.runNow(this@SettingsActivity)
+                if (AsrSettings.phoneTranscribeEnabled(this@SettingsActivity)) {
+                    TranscribeWorker.enqueue(this@SettingsActivity)
+                }
+                lastResult = "已触发上传，切回首页可看队列与失败原因。"
+                refresh()
+            }
+        })
+
         return ScrollView(this).apply { addView(root) }
     }
 
@@ -176,6 +253,12 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun showCredentialDialog(engine: AsrEngine) {
         val fields = AsrSettings.credentialFields(engine)
+        if (fields.isEmpty()) {
+            // 豆包网页版的凭据编译期内置，没有可填字段——不弹空对话框
+            lastResult = "「${engine.label}」的凭据是编译期内置的（local.properties），这里不需要填写。"
+            refresh()
+            return
+        }
         val pad = (20 * resources.displayMetrics.density).toInt()
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL

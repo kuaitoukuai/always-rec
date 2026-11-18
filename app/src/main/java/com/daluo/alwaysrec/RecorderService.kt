@@ -165,7 +165,9 @@ class RecorderService : Service() {
                         caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
                     if (usable) {
                         UploadWorker.runOnWifi(this@RecorderService)
-                        TranscribeWorker.enqueue(this@RecorderService)
+                        if (AsrSettings.phoneTranscribeEnabled(this@RecorderService)) {
+                            TranscribeWorker.enqueue(this@RecorderService)
+                        }
                     }
                 }
             }
@@ -208,11 +210,10 @@ class RecorderService : Service() {
         // 上一次如果被 ROM 杀掉，可能留下只有 .aac 没有 .meta 的片段，
         // 那些片段永远不会进上传队列，这里先补 meta 救回来。
         val rescued = runCatching { Spool(this).recoverOrphans() }.getOrDefault(0)
-        if (rescued > 0) {
-            android.util.Log.i("AlwaysRec", "恢复 $rescued 个孤儿片段")
-            TranscribeWorker.enqueue(this)
-            UploadWorker.runOnWifi(this)
-        }
+        if (rescued > 0) android.util.Log.i("AlwaysRec", "恢复 $rescued 个孤儿片段")
+        // 每次服务启动都补排一次：上次被杀时留在 pending 的片段，靠这一下回到上传队列
+        if (AsrSettings.phoneTranscribeEnabled(this)) TranscribeWorker.enqueue(this)
+        UploadWorker.runOnWifi(this)
 
         registerWifiWatcher()
         startHeartbeat()
@@ -232,13 +233,20 @@ class RecorderService : Service() {
     private suspend fun captureLoop() {
         val cfg = RecConfig()
         val spool = Spool(this)
-        val engine = SegmentEngine(cfg, spool) { st ->
-            _state.value = st
-            // 片段一封口就排一次转写，用户不用等到上传时才看到文字
-            if (!st.active) TranscribeWorker.enqueue(this)
-        }
+        val engine = SegmentEngine(
+            cfg = cfg,
+            spool = spool,
+            onState = { st -> _state.value = st },
+            onCommit = {
+                // 落盘就排上传：不等 15 分钟周期任务，也不受"要不要转写"影响。
+                // 说满上限被切开的段同样会走到这里，不必等整场谈话结束。
+                UploadWorker.runOnWifi(this)
+                if (AsrSettings.phoneTranscribeEnabled(this)) TranscribeWorker.enqueue(this)
+            },
+        )
 
         var recorder: AudioRecord? = null
+        LiveText.start()
         try {
             while (scope.isActive && running) {
                 recorder = openRecorder(cfg)
@@ -254,7 +262,11 @@ class RecorderService : Service() {
                 while (running) {
                     val n = recorder.read(buf, 0, buf.size)
                     when {
-                        n > 0 -> engine.onPcm(buf, n)
+                        n > 0 -> {
+                            engine.onPcm(buf, n)
+                            // 同一份 PCM 旁路给主界面的实时文字（只在检测到人声时才推流）
+                            LiveText.onPcm(buf, n)
+                        }
                         // 插拔耳机、蓝牙切换会导致 AudioRecord 断开，必须重开
                         n == AudioRecord.ERROR_DEAD_OBJECT -> break
                         n < 0 -> break
@@ -269,6 +281,7 @@ class RecorderService : Service() {
         } catch (t: Throwable) {
             _state.value = RecordingState(false)
         } finally {
+            LiveText.stop()
             engine.finish()
             runCatching { recorder?.stop() }
             runCatching { recorder?.release() }

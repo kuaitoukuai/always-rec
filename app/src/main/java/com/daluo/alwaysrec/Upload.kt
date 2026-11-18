@@ -1,6 +1,8 @@
 package com.daluo.alwaysrec
 
 import android.content.Context
+import android.os.SystemClock
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -39,14 +41,14 @@ interface UploadSink {
     suspend fun upload(meta: SegmentMeta): Boolean
 
     /**
-     * 这个 sink 是否支持上传伴随文本。
-     * 不支持时不要排队重试 —— 否则每次运行都会攒下一堆永远传不出去的文本。
+     * 这个 sink 是否支持上传伴随文件（音频之外的小文件）。
+     * 不支持时不要排队重试 —— 否则每次运行都会攒下一堆永远传不出去的文件。
      */
     val supportsCompanion: Boolean get() = false
 
     /**
-     * 上传伴随文本（转写结果）。默认不支持。
-     * 传上去的目的是让后端复用现成文本，不必重复调 ASR 再花一次钱。
+     * 上传伴随文件：`<id>.json` 元数据、`<id>.txt` 转写结果都走这里。
+     * 传上去的目的是让后端不必再猜时间、也不必重复调 ASR 花第二次钱。
      */
     suspend fun uploadCompanion(meta: SegmentMeta, name: String, bytes: ByteArray): Boolean = false
 
@@ -89,9 +91,10 @@ class HttpPutSink(
  *  - APP_KEY / APP_SECRET：网盘开放平台应用信息
  *  - access_token / refresh_token：首次授权后拿到，存 SharedPreferences
  *
- * 分片规则：网盘以 4MB 为一块。本项目单片最长 5 分钟、32kbps，约 1.2MB，
- * 永远只有一块，所以 block_list 就是整文件 MD5 的单元素数组。
- * 若你后续调大 maxSegmentMs 超过约 16 分钟，这里需要改成分块算 MD5。
+ * 分片规则：网盘以 4MB 为一块。3 分钟一段、96kbps 约 2.2MB，单个块就装得下；
+ * 但 block_list 仍按**逐块 MD5** 实现 —— 网盘上还有 0.6.0/0.6.1 录下的
+ * 30 分钟片段（约 21MB，跨 6 块），单块实现在那些文件上会被判不合法。
+ * 这一点跟 0.5.x 的单块实现不同 —— 那时单片只有 400KB，一块就够。
  */
 class BaiduPanSink(
     private val ctx: Context,
@@ -232,25 +235,39 @@ class BaiduPanSink(
 /**
  * 上传调度。
  *
- * 省电的关键在这里，而不是录音本身：
- *  - 只在 WiFi 下传（UNMETERED），避免蜂窝网络唤醒和高额流量
- *  - 15 分钟一次，WorkManager 会自动合并批次
- *  - 断网 / 失败自动退避重试，永远不丢本地文件
+ * 0.6.0 的设计原则只有一条：**归档不依赖解析**。
+ *   - 这里不再调用任何 ASR。以前是"上传前先补齐转写"，一旦转写引擎被风控/欠费，
+ *     整条上传链就被一起拖住 —— 那正是 11-13 之后积压一千多段的直接原因。
+ *   - 每段先传 aac、再传 `<id>.json`（时间、时长、设备、码率），
+ *     两者都确认才标记完成。时间信息不会只存在于手机里。
+ *   - 没有"尝试 20 次就永久放弃"。失败只会退到队尾，下次接着来。
+ *   - 单次运行按时间预算切分（WorkManager 上限 10 分钟），传不完就 Result.retry()。
+ *
+ * 省电策略不变：周期任务只在 WiFi（UNMETERED）下跑；用户点"立即上传"才走蜂窝。
  */
 class UploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
 
     companion object {
         private const val UNIQUE_NAME = "always_rec_upload"
         private const val WIFI_UNIQUE = "always_rec_upload_wifi"
-        private const val MAX_ATTEMPTS = 20
         private const val TXT_RETRY = "txtretry"
 
-        private fun retryDir(ctx: Context): File =
+        /** WorkManager 单次执行上限 10 分钟，留 3 分钟收尾，避免整轮被系统砍掉。 */
+        private const val BUDGET_MS = 7 * 60 * 1000L
+
+        /** 连续失败超过这个次数的片段排到队尾，别让一个坏文件挡住整条队列。 */
+        private const val FAIL_FIRST_LIMIT = 10
+
+        internal fun retryDir(ctx: Context): File =
             File(ctx.filesDir, TXT_RETRY).apply { mkdirs() }
 
-        /** 文本上传失败的兜底：音频已经进 done 了，只能把文本单独存一份等下次补传。 */
-        /** 返回是否真的落盘成功；写失败不能把 aac 标记成已上传，否则文本彻底丢失。 */
-        private fun queueCompanion(ctx: Context, id: String, text: String): Boolean =
+        /**
+         * 转写结果暂时传不上去时落地排队。
+         *
+         * 注意：这是**可选增强**的队列。音频与元数据的归档不经过它，
+         * 所以哪怕这里一直失败，也不会影响"录音有没有保存"这个核心承诺。
+         */
+        internal fun queueText(ctx: Context, id: String, text: String): Boolean =
             runCatching {
                 File(retryDir(ctx), "$id.txt").writeText(text, Charsets.UTF_8)
                 true
@@ -259,7 +276,7 @@ class UploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
                 false
             }
 
-        private suspend fun retryCompanions(ctx: Context, sink: UploadSink) {
+        private suspend fun drainTextQueue(ctx: Context, sink: UploadSink) {
             if (!sink.supportsCompanion) return
             val files = retryDir(ctx).listFiles { f -> f.name.endsWith(".txt") } ?: return
             for (f in files) {
@@ -282,12 +299,42 @@ class UploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
             }
         }
 
-        /** 片段 id 形如 20261106_114547_1466，用于还原它属于哪一天。 */
+        /** 片段 id 形如 20261116_114547_1466，用于还原它属于哪一天。 */
         private fun startedAtOf(id: String): Long? = runCatching {
             val p = id.split("_")
             if (p.size < 2) return@runCatching null
             SimpleDateFormat("yyyyMMddHHmmss", Locale.US).parse(p[0] + p[1])?.time
         }.getOrNull()
+
+        /**
+         * 每段录音的元数据。跟 aac 同名、同目录，后端拿到文件就知道
+         * 这段是什么时候录的、多长、哪台设备、什么编码参数，不用再从文件名猜。
+         */
+        internal fun sidecar(ctx: Context, meta: SegmentMeta): ByteArray {
+            val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US)
+                .format(java.util.Date(meta.startedAt))
+            val o = JSONObject().apply {
+                put("schema", 1)
+                put("id", meta.id)
+                put("device", DeviceInfo.folder(ctx))
+                put("device_label", DeviceInfo.label(ctx))
+                put("device_id", DeviceInfo.id(ctx))
+                put("model", DeviceInfo.model())
+                put("app", "AlwaysRec")
+                put("version", BuildConfig.VERSION_NAME)
+                put("started_at_ms", meta.startedAt)
+                put("started_at", iso)
+                put("duration_ms", meta.durationMs)
+                put("bytes", meta.audio.length())
+                put("sample_rate", 16_000)
+                put("channels", 1)
+                put("codec", "aac-adts")
+                if (meta.bitrate > 0) put("bitrate", meta.bitrate)
+                put("vad", meta.vad)
+                put("recovered", meta.recovered)
+            }
+            return o.toString().toByteArray(Charsets.UTF_8)
+        }
 
         fun schedule(ctx: Context) {
             val constraints = Constraints.Builder()
@@ -295,6 +342,7 @@ class UploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
                 .build()
             val req = PeriodicWorkRequestBuilder<UploadWorker>(15, TimeUnit.MINUTES)
                 .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 60, TimeUnit.SECONDS)
                 .build()
             WorkManager.getInstance(ctx)
                 .enqueueUniquePeriodicWork(UNIQUE_NAME, ExistingPeriodicWorkPolicy.KEEP, req)
@@ -315,90 +363,113 @@ class UploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
                         .setRequiredNetworkType(NetworkType.CONNECTED)
                         .build(),
                 )
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 60, TimeUnit.SECONDS)
                 .build()
-            WorkManager.getInstance(ctx).enqueue(req)
+            WorkManager.getInstance(ctx)
+                .enqueueUniqueWork(UNIQUE_NAME + "_now", ExistingWorkPolicy.KEEP, req)
         }
 
         /**
-         * 连上 WiFi 时触发。用 KEEP 去重，否则网络状态回调一抖动就会堆出一串任务。
+         * 连上 WiFi / 刚录完一段时触发。用 KEEP 去重，
+         * 否则网络状态回调一抖动、或者连续封片，就会堆出一串重复任务。
          */
         fun runOnWifi(ctx: Context) {
-            val req = OneTimeWorkRequestBuilder<UploadWorker>()
-                .setConstraints(
-                    Constraints.Builder()
-                        .setRequiredNetworkType(NetworkType.UNMETERED)
-                        .build(),
-                )
-                .build()
             WorkManager.getInstance(ctx)
-                .enqueueUniqueWork(WIFI_UNIQUE, ExistingWorkPolicy.KEEP, req)
+                .enqueueUniqueWork(WIFI_UNIQUE, ExistingWorkPolicy.KEEP, wifiRequest())
+        }
+
+        private fun wifiRequest() = OneTimeWorkRequestBuilder<UploadWorker>()
+            .setConstraints(
+                Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.UNMETERED)
+                    .build(),
+            )
+            .build()
+
+        /**
+         * 这一轮预算用完、队列还没清空时，把自己接在后面再跑一轮。
+         *
+         * 不用 Result.retry()：WorkManager 的重试是指数退避（60s → 120s → … 最长 5 小时），
+         * 一千多段积压会被越拖越慢。追加一个新任务则是"立刻接着干"，退避从头开始。
+         */
+        private fun enqueueNext(ctx: Context) {
+            WorkManager.getInstance(ctx)
+                .enqueueUniqueWork(WIFI_UNIQUE, ExistingWorkPolicy.APPEND_OR_REPLACE, wifiRequest())
         }
     }
 
     override suspend fun doWork(): Result {
-        val spool = Spool(applicationContext)
-        val store = TranscriptStore(applicationContext)
-        val sink: UploadSink = Uploader.current(applicationContext) ?: return Result.success()
-        val hasAsr = LocalAsr.available(applicationContext)
+        val ctx = applicationContext
+        val spool = Spool(ctx)
+        val sink: UploadSink = Uploader.current(ctx) ?: return Result.success()
 
         return WorkLock.upload.withLock {
-            // 上次音频传成功、文本没传成功的，先补传（评审报告 P1-2）
-            retryCompanions(applicationContext, sink)
+            // 先传一次心跳：哪怕这一轮一个音频都没传完，电脑端也能看到设备是活的、
+            // 队列有多长、上次成功是什么时候。
+            runCatching { sink.uploadStatus(Heartbeat.payload(ctx)) }
 
+            // 文本是可选增强，先补它，成本低
+            runCatching { drainTextQueue(ctx, sink) }
+
+            // 老失败、重试次数多的排到后面：坏文件不该挡住新录音
+            val queue = spool.pending()
+                .sortedWith(compareBy({ it.attempts >= FAIL_FIRST_LIMIT }, { it.createdAt }))
+            val deadline = SystemClock.elapsedRealtime() + BUDGET_MS
+
+            var done = 0
             var failed = 0
-            for (meta in spool.pending().take(50)) {
-                if (meta.attempts >= MAX_ATTEMPTS) continue
+            var left = 0
 
-                // 上传前补齐转写：保证云端 aac 和 txt 成对，后端不用再单独跑 ASR
-                // 用 null 判断而不是空白判断 —— 空字符串代表"已经识别过，确认没人说话"，
-                // 不该再调一次 ASR
-                var text = runCatching { store.load(meta.id)?.text }.getOrNull()
-                if (text == null && hasAsr) {
-                    // 走统一的引擎入口（百度优先），不要在这里单独写一套 ——
-                    // 之前这里硬编码阿里，欠费后每片都要白等一次失败的请求。
-                    // 和转写 Worker 互斥，避免同一段被两次 ASR（评审报告 P1-6）
-                    val r = WorkLock.asr.withLock {
-                        LocalAsr.transcribe(applicationContext, meta.audio)
-                    }
-                    if (r.text != null) {
-                        store.save(meta.id, r.text)
-                        text = r.text
-                    } else if (r.ok) {
-                        store.save(meta.id, "")
-                        text = ""
-                    }
+            for (meta in queue) {
+                if (SystemClock.elapsedRealtime() > deadline) {
+                    left++
+                    continue
                 }
 
-                val ok = runCatching { sink.upload(meta) }
+                // 1) 音频本体：先落云，哪怕后面的元数据传不上去
+                val audioOk = runCatching { sink.upload(meta) }
                     .onFailure { android.util.Log.w("AlwaysRec", "上传失败 ${meta.id}", it) }
                     .getOrDefault(false)
 
-                var textPending = false
-                if (ok && text != null && sink.supportsCompanion) {
-                    // 空结果也传一个占位符：后端据此知道"这段确实没人说话"，
-                    // 而不是"手机没传文本"，从而不再重复识别（评审报告 P1-1）
-                    val payload = if (text.isEmpty()) " " else text
-                    val sent = runCatching {
-                        sink.uploadCompanion(meta, "${meta.id}.txt", payload.toByteArray(Charsets.UTF_8))
+                // 2) 元数据：时间、时长、设备。两者都成，才算这一段归档完成。
+                // 只有 0.6.0 之后录的片段才带 bitrate 字段（老片段的 meta 里没有），
+                // 老积压就不再额外发一遍 JSON —— 文件名里本来就有开始时间，
+                // 这样一千多条历史积压能少一半请求，先把音频本体追平。
+                val wantSidecar = meta.bitrate > 0
+                val sideOk = when {
+                    !audioOk -> false
+                    !sink.supportsCompanion -> true
+                    !wantSidecar -> true
+                    else -> runCatching {
+                        sink.uploadCompanion(meta, "${meta.id}.json", sidecar(ctx, meta))
                     }.onFailure {
-                        android.util.Log.w("AlwaysRec", "文本上传失败 ${meta.id}", it)
+                        android.util.Log.w("AlwaysRec", "元数据上传失败 ${meta.id}", it)
                     }.getOrDefault(false)
-                    // 文本没传上去就排队，下次运行补传；排队也失败则保持 pending
-                    if (!sent && !queueCompanion(applicationContext, meta.id, payload)) {
-                        textPending = true
-                    }
-                } else if (ok && hasAsr && text == null) {
-                    // 转写失败（引擎欠费/网络错）但 aac 传成功了：
-                    // 绝不能 markAttempt(true)，否则片段进入 done，
-                    // 之后再没有路径把 txt 补传到云端。
-                    textPending = true
-                    android.util.Log.w("AlwaysRec", "转写未出结果 ${meta.id}，保持 pending 等下轮补")
                 }
-                spool.markAttempt(meta, ok && !textPending)
-                if (!ok || textPending) failed++
+
+                val ok = audioOk && sideOk
+                spool.markAttempt(meta, ok)
+                if (ok) done++ else failed++
             }
+
+            // 结尾再刷一次心跳，带上这一轮之后的队列长度
+            runCatching { sink.uploadStatus(Heartbeat.payload(ctx)) }
             spool.pruneUploaded()
-            if (failed == 0) Result.success() else Result.retry()
+
+            // 计数一次性写盘：一条一条 apply() 会让 SharedPreferences 重写上千次
+            if (done > 0) {
+                Archive.markUploaded(ctx, done)
+                Archive.clearError(ctx)
+            }
+            android.util.Log.i(
+                "AlwaysRec",
+                "上传一轮：成功 $done，失败 $failed，剩余 $left，队列 ${queue.size}",
+            )
+
+            // 还有没轮到的：立刻排下一轮，把积压一次追平；
+            // 失败的不在这里空转，留给 15 分钟的周期任务和下一次联网回调。
+            if (left > 0) enqueueNext(ctx)
+            Result.success()
         }
     }
 }
@@ -423,6 +494,7 @@ object Uploader {
                     bdstoken = LocalConfig.BAIDU_BDSTOKEN,
                     remoteDir = LocalConfig.BAIDU_DIR,
                     device = DeviceInfo.folder(ctx),
+                    report = { Archive.markError(ctx, it) },
                 )
             }
 

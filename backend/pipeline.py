@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -249,6 +250,100 @@ def read_companion(clip: Clip) -> list[asr_mod.Segment] | None:
     return [asr_mod.Segment(0.0, clip.seconds, txt)]
 
 
+MAX_ASR_ATTEMPTS = 5
+# 第 1..5 次失败后的等待（分钟）：5m / 30m / 2h / 12h / 24h
+ASR_BACKOFF_MIN = (5, 30, 120, 720, 1440)
+
+
+def failed_dir(cache_dir: Path) -> Path:
+    """
+    ASR 失败记录目录。
+
+    刻意放在 transcripts 的**同级**而不是里面：`collect_cached()` 会
+    `rglob("*.json")`，把 _failed 里的记录当成转写缓存解析。
+    """
+    d = cache_dir.parent / "_failed"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _failed_path(cache_dir: Path, clip: Clip) -> Path:
+    stem = f"{clip.clip_id}.{clip.device}" if clip.device else clip.clip_id
+    return failed_dir(cache_dir) / f"{stem}.json"
+
+
+def load_failure(cache_dir: Path, clip: Clip) -> dict:
+    p = _failed_path(cache_dir, clip)
+    if not p.exists():
+        return {}
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def asr_deferred(cache_dir: Path, clip: Clip) -> bool:
+    """还没到退避时间、或已经转人工的片段：本轮直接跳过。"""
+    rec = load_failure(cache_dir, clip)
+    if not rec:
+        return False
+    if int(rec.get("attempts", 0)) >= MAX_ASR_ATTEMPTS:
+        return True
+    return time.time() < float(rec.get("next_retry_at", 0) or 0)
+
+
+def note_asr_failure(cache_dir: Path, clip: Clip, err: Exception) -> dict:
+    """
+    记一次失败，返回写进文件的记录。
+
+    0.6.1 之前 `except` 分支只 `print + continue`，于是 60 秒一轮的 sync
+    会把同一个失败片段无限重跑（每次都重新计费）；写空缓存又会永久丢内容。
+    现在记账退避，到上限标 gave_up 转人工，既不丢内容也不烧钱。
+    """
+    rec = load_failure(cache_dir, clip)
+    n = int(rec.get("attempts", 0)) + 1
+    wait = ASR_BACKOFF_MIN[min(n, len(ASR_BACKOFF_MIN)) - 1]
+    rec.update(
+        {
+            "clip": clip.clip_id,
+            "device": clip.device,
+            "attempts": n,
+            "last_error": f"{type(err).__name__}: {err}"[:300],
+            "next_retry_at": time.time() + wait * 60,
+            "next_retry_at_text": (
+                datetime.now() + timedelta(minutes=wait)
+            ).strftime("%Y-%m-%d %H:%M:%S"),
+            "gave_up": n >= MAX_ASR_ATTEMPTS,
+        }
+    )
+    try:
+        _failed_path(cache_dir, clip).write_text(
+            json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8"
+        )
+    except OSError:
+        pass
+    return rec
+
+
+def clear_failure(cache_dir: Path, clip: Clip) -> None:
+    try:
+        _failed_path(cache_dir, clip).unlink()
+    except OSError:
+        pass
+
+
+def count_failed(cache_dir: Path) -> int:
+    """转人工（gave_up）的片段数，给看板/日志用。"""
+    n = 0
+    for f in failed_dir(cache_dir).glob("*.json"):
+        try:
+            if json.loads(f.read_text(encoding="utf-8")).get("gave_up"):
+                n += 1
+        except Exception:
+            continue
+    return n
+
+
 def build_timeline(
     clips: list[Clip],
     transcriber,
@@ -262,6 +357,8 @@ def build_timeline(
 
     逐句过一遍 [textclean]：折叠「嗯嗯嗯」、丢掉整句只有语气词的片段。
     判废原因记在 dropped_stats 里，跑完打印一行，方便判断阈值是不是太狠。
+
+    失败不写缓存、也不当成空结论：记在 `_failed/` 里按退避重试（见 [note_asr_failure]）。
     """
     lines: list[tuple[datetime, str]] = []
     hits = news = 0
@@ -270,7 +367,12 @@ def build_timeline(
     stats.setdefault("by_reason", {})
 
     print(f"共 {len(clips)} 片")
+    deferred = 0
     for i, clip in enumerate(clips, 1):
+        # 退避窗口内 / 已转人工的，本轮不碰：60 秒一轮的 sync 否则就是无限重试
+        if asr_deferred(cache_dir, clip):
+            deferred += 1
+            continue
         segs = load_cached(cache_dir, clip.clip_id, clip.device)
         if segs is not None:
             hits += 1
@@ -278,15 +380,24 @@ def build_timeline(
             segs = read_companion(clip)
             if segs is not None:
                 save_cached(cache_dir, clip.clip_id, segs, clip.device)
+                clear_failure(cache_dir, clip)
                 hits += 1
             else:
                 print(f"  [{i}/{len(clips)}] {clip.clip_id} ...", end="", flush=True)
                 try:
                     segs = transcriber.transcribe(str(clip.path))
                 except Exception as e:
-                    print(f" 失败: {e}")
+                    rec = note_asr_failure(cache_dir, clip, e)
+                    if rec["gave_up"]:
+                        print(f" 失败，已转人工（{rec['attempts']} 次）: {e}")
+                    else:
+                        print(
+                            f" 失败（{rec['attempts']}/{MAX_ASR_ATTEMPTS}，"
+                            f"下次 {rec['next_retry_at_text']}）: {e}"
+                        )
                     continue
                 save_cached(cache_dir, clip.clip_id, segs, clip.device)
+                clear_failure(cache_dir, clip)
                 news += 1
                 print(f" {len(segs)} 句" if segs else " 空")
 
@@ -302,6 +413,11 @@ def build_timeline(
                 continue
             lines.append((clip.start + timedelta(seconds=s.start), tc.clean(text)))
 
+    if deferred:
+        print(f"跳过 {deferred} 片（退避中或已转人工，见 {failed_dir(cache_dir)}）")
+    stuck = count_failed(cache_dir)
+    if stuck and (deferred or news):
+        print(f"⚠️ 累计 {stuck} 片转人工，需换引擎或人工处理：{failed_dir(cache_dir)}")
     if hits:
         print(f"复用缓存 {hits} 片，新转写 {news} 片")
 

@@ -33,7 +33,9 @@ import kotlin.random.Random
  *     （官方错误码 4000：1 秒内最多发 3 秒音频）
  *  3. 收集 result.slice_type=2 的稳态句，收到 final=1 结束
  *
- * 手机单片上限 55 秒，天然在「单次 5 分钟」以内，不需要切片。
+ * 手机单片 3 分钟（`RecConfig.maxSegmentMs`），按 3 倍速推流约 60 秒推完，
+ * 既在 WAIT_SECONDS=120 内，也远低于官方「单次连接 5 分钟」上限。
+ * 注意：0.6.0~0.6.1 曾把单片放到 30 分钟，推流要 10 分钟，必然超时。
  */
 object TencentAsr {
 

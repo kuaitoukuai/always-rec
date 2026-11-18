@@ -19,31 +19,29 @@
 
 ```
 T+0      AudioRecord 持续读 20ms 帧
-T+0      能量 VAD 判定，idle 态写入 8 秒环形缓冲
-T+n      连续 60ms 人声 → 触发 open()
-T+n      ring buffer 整段吐出（补回话头）→ AAC 编码 → 写入 .aac
-T+n+k    静音 5 秒 → close()，写 .meta（含 durationMs / startedAt）
-T+n+k    ┐
-         ├─→ TranscribeWorker（WiFi 限定）
-         │       ↓ AacDecoder：MediaCodec 解 ADTS AAC → 16k 单声道 PCM
-         │       ↓ BaiduAsr：POST vop.baidu.com（裸 PCM，单片 ≤55s）
-         │       ↓ 写 transcripts/<id>.txt
-         │       ↓ 转写成功后立即触发 UploadWorker
+T+0      能量 VAD 判定，idle 态写入 3 秒环形缓冲
+T+n      连续 120ms 人声 → 触发 open()
+T+n      ring buffer 整段吐出（补回话头）→ AAC 96kbps 编码 → 写入 .aac
+T+n+k    静音 30 秒 → close()，写 .meta（durationMs / startedAt / bitrate）
+T+n+k    ┐（说满 3 分钟则无缝 open 下一段，不回到 idle，不丢帧）
+         ├─→ UploadWorker（WiFi 触发，**与转写无关**）
+         │       ↓ 上传 <id>.aac
+         │       ↓ 上传 <id>.json（开始时间 / 时长 / 设备 / 编码参数）
+         │       ↓ 成功后 pending → done
          │
-         └─→ UploadWorker（WiFi 触发）
-                 ↓ 上传 aac
-                 ↓ 上传同名 txt（后端可复用；没有 txt 时后端自己转写）
-                 ↓ 成功后 pending → done
+         └─→ TranscribeWorker（可选，0.6.0 默认关闭）
+                 ↓ AacDecoder：MediaCodec 解 ADTS AAC → 16k 单声道 PCM
+                 ↓ BaiduAsr：POST vop.baidu.com（裸 PCM，按 58s 切片）
+                 ↓ 写 transcripts/<id>.txt，排进补传队列
 T+m      心跳（每 10 分钟）：写本地 status.json + 上传网盘 _状态/<设备名>.json
 ```
 
-> **解析在手机上完成，电脑不是前置条件。** 0.4.0 起手机默认直连腾讯实时识别
-> （用的是同一套 AK/SK，写在 `local.properties`），封片后几秒到几十秒就能出文字；
-> 全天纪要在手机上直接调 DeepSeek。电脑端 pipeline 是**可选增强**：
-> 跑过之后再点「同步」，可以拿到电脑那份更完整的结果（优先展示）。
+> **0.6.0：归档优先，解析可选。** 手机只负责录 + 传，本机转写默认关闭；
+> 想在本机看文字，到「设置 → 本机转写」打开即可（引擎仍是腾讯 / 百度 / 豆包 / Groq 可选）。
+> 电脑端 pipeline 也不是前置条件：网盘上有音频和 `<id>.json`，什么时候解析都行。
 >
-> 网络约束：转写和上传都限定 `UNMETERED`（WiFi）。PCM 体积是 aac 的 4 倍，
-> 蜂窝期间片段照录照存、任务排队，一进 WiFi 自动补齐。
+> 网络约束：上传限定 `UNMETERED`（WiFi）；点「立即上传」可以走蜂窝。
+> 蜂窝期间片段照录照存、任务排队，一进 WiFi 自动补齐。转写打开时同样只在 WiFi 下跑。
 
 电脑端：
 
@@ -132,10 +130,13 @@ val bufSize = maxOf(minBuf * 4, sampleRate * 2)  // 至少 1 秒
 `AacDecoder` 用 MediaExtractor + MediaCodec 解成 16k 单声道 PCM（不做重采样，
 录音编码参数就是 16k/mono），再 POST `vop.baidu.com/server_api`。
 
-- 单片 ≤55 秒（`RecConfig.maxSegmentMs`），超过的按「最安静的 20ms 帧」切
+- 采集端单片 3 分钟（`RecConfig.maxSegmentMs`），手机端转写时按 55 秒切片送百度；
+  后端 `asr.py` 同样按 `chunk_seconds=58` 切，长文件不影响识别
 - token 走 `aip.baidubce.com/oauth/2.0/token`，缓存进 SharedPreferences，提前 1 小时过期
 - 裸 PCM POST（不做 base64），body 直接是字节，省 1/3 流量
-- `err_no` 语义：110/111 刷 token 重试；3301/3303/3307 视为「这段没内容」而非失败
+- `err_no` 语义（0.6.2 收紧）：110/111 刷 token 重试一次；**3301** 是音频质量差，
+  视为「这段没内容」；**3303/3307 是服务端临时故障**，先原样重试一次，仍失败按 `ok=false`
+  记账重试 —— 原来三个码一起当静音，会把服务端抖动直接变成永久空标记
 
 > 为什么换掉阿里：`qwen3-asr-flash` 虽然直接吃 aac、链路更短，
 > 但那个账号欠费后手机端一条都转不出来（2026-11-06 实测 122 段 → 0 段），

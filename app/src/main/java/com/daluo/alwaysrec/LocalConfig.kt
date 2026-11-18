@@ -61,6 +61,27 @@ object LocalConfig {
     val GROQ_KEY: String = BuildConfig.GROQ_KEY
     val GROQ_PROXY: String = BuildConfig.GROQ_PROXY
 
+    // ---- 火山引擎「豆包流式语音识别大模型 2.0」（与豆包输入法同源）----
+    /**
+     * 走官方开放接口 wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream。
+     * 不是输入法私有 Frontier 网关：后者需要 AppLog did / x-tt-token / 签名 query，
+     * 第三方应用无法稳定复用，也不适合搬用（见逆向报告）。
+     */
+    val DOUBAO_ASR_KEY: String = BuildConfig.DOUBAO_ASR_KEY
+    val DOUBAO_ASR_RESOURCE_ID: String = BuildConfig.DOUBAO_ASR_RESOURCE_ID
+
+    // ---- 豆包网页版 samantha（近场实时听写，个人自用）----
+    /**
+     * 凭据从 local.properties 注入，编译期写死；设置页仍可运行时覆盖。
+     * 仅用于自己设备上的近场听写，不要随 APK 分发给别人。
+     */
+    val DOUBAO_COOKIE: String = BuildConfig.DOUBAO_COOKIE
+    val DOUBAO_DEVICE_ID: String = BuildConfig.DOUBAO_DEVICE_ID
+    val DOUBAO_WEB_ID: String = BuildConfig.DOUBAO_WEB_ID
+
+    val hasDoubaoWeb: Boolean
+        get() = DOUBAO_COOKIE.isNotBlank() && DOUBAO_DEVICE_ID.isNotBlank() && DOUBAO_WEB_ID.isNotBlank()
+
     // ---- DeepSeek（手机端生成概要）----
     val DEEPSEEK_KEY: String = BuildConfig.DEEPSEEK_KEY
     val DEEPSEEK_MODEL: String = BuildConfig.DEEPSEEK_MODEL

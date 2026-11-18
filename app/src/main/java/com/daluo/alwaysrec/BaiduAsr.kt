@@ -160,8 +160,17 @@ object BaiduAsr {
                     else recognize(ctx, pcm, fresh, key, secret, fast = fast, retried = true)
                 }
 
-                // 音频质量差/引擎识别不出 → 不是失败，当作「这段没内容」
-                3301, 3303, 3307 -> AsrResult(true, null)
+                // 3301 = 音频质量差/没听清。这是「确认这段没内容」，写空标记是诚实的结论。
+                3301 -> AsrResult(true, null)
+
+                // 3303/3307 = 百度服务端临时故障（服务不可用 / 请求超限），**不是**「没人说话」。
+                // 0.6.2 之前三个码一起当静音，等于把一次服务端抖动变成永久空标记。
+                // 这里按 backend/asr.py 的口径先原样重试一次，仍失败才报错交给记账重试。
+                3303, 3307 -> if (retried) {
+                    AsrResult(false, null, "百度服务端错误 err_no=$err ${j.optString("err_msg")}")
+                } else {
+                    recognize(ctx, pcm, token, key, secret, fast = fast, retried = true)
+                }
 
                 else -> AsrResult(false, null, "err_no=$err ${j.optString("err_msg")}")
             }

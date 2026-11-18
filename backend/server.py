@@ -31,7 +31,14 @@ import llm
 import publish as publish_mod
 import summary
 from baidu_pan import BaiduPan
-from pipeline import build_timeline, collect_pan, load_config, normalize, probe_duration_ms
+from pipeline import (
+    build_timeline,
+    collect_pan,
+    count_failed,
+    load_config,
+    normalize,
+    probe_duration_ms,
+)
 
 HERE = Path(__file__).resolve().parent
 CFG = load_config(HERE / "config.json")
@@ -290,13 +297,33 @@ def recent_dates(days: int = 2) -> list[str]:
     return [(now - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(max(1, days))]
 
 
+_TRANSCRIBER = None
+_TRANSCRIBER_KEY = ""
+
+
+def get_transcriber():
+    """
+    进程级单例（0.6.2）。
+
+    sync_once 原来每轮（60 秒）都 asr_mod.build(...) 重建一次 transcriber，
+    百度 access_token 的进程内缓存跟着一起失效 —— 等于每分钟白换一次 token，
+    还容易撞 QPS 限制。配置变了（看板重启或 config.json 改动）才重建。
+    """
+    global _TRANSCRIBER, _TRANSCRIBER_KEY
+    key = json.dumps(CFG.get("asr", {}), sort_keys=True, ensure_ascii=False, default=str)
+    if _TRANSCRIBER is None or key != _TRANSCRIBER_KEY:
+        _TRANSCRIBER = asr_mod.build(CFG["asr"])
+        _TRANSCRIBER_KEY = key
+    return _TRANSCRIBER
+
+
 def sync_once(dates: str | list[str] | None = None) -> dict:
     if isinstance(dates, str):
         dates = [dates]
     elif not dates:
         dates = recent_dates(1)
 
-    result = {"clips": 0, "transcribed": 0, "devices": 0, "days": len(dates), "error": None}
+    result = {"clips": 0, "transcribed": 0, "devices": 0, "days": len(dates), "failed": 0, "error": None}
     try:
         pan = BaiduPan(CFG["baidu"]["cookie_file"])
         remote_status = f'{CFG["baidu"]["remote_dir"].rstrip("/")}/_状态'
@@ -330,9 +357,11 @@ def sync_once(dates: str | list[str] | None = None) -> dict:
         result["clips"] = len(clips)
         result["devices"] = len({c.device for c in clips})
         if clips:
-            transcriber = asr_mod.build(CFG["asr"])
+            transcriber = get_transcriber()
             _, _, news = build_timeline(clips, transcriber, TRANS_DIR)
             result["transcribed"] = news
+            # 已转人工的段数（连续失败到上限），看板上要能看见，不能静默丢
+            result["failed"] = count_failed(TRANS_DIR)
     except Exception as e:
         result["error"] = str(e)[:200]
     return result
@@ -376,6 +405,7 @@ def sync_loop(interval: int = 300, days: int = 2) -> None:
             r = sync_once(recent_dates(days))
             (WORK / "last_sync.txt").write_text(
                 f"{datetime.now():%H:%M:%S} · {r['clips']} 段 · 新增 {r['transcribed']}"
+                + (f" · 待人工 {r['failed']}" if r.get("failed") else "")
                 + (f" · {r['error']}" if r["error"] else ""),
                 encoding="utf-8",
             )

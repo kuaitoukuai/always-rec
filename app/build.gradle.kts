@@ -42,8 +42,8 @@ android {
         applicationId = "com.daluo.alwaysrec"
         minSdk = 26
         targetSdk = 36
-        versionCode = 8
-        versionName = "0.5.0"
+        versionCode = 13
+        versionName = "0.6.2"
 
         buildConfigField("String", "BAIDU_BDUSS", "\"${secret("baidu.bduss")}\"")
         buildConfigField("String", "BAIDU_STOKEN", "\"${secret("baidu.stoken")}\"")
@@ -59,6 +59,12 @@ android {
         buildConfigField("String", "GROQ_PROXY", "\"${secret("groq.proxy")}\"")
         buildConfigField("String", "DEEPSEEK_KEY", "\"${secret("deepseek.key")}\"")
         buildConfigField("String", "DEEPSEEK_MODEL", "\"${secret("deepseek.model").ifBlank { "deepseek-flash" }}\"")
+        // 豆包网页版实时听写（个人自用，凭据编译进 APK；设置页运行时可覆盖）
+        buildConfigField("String", "DOUBAO_COOKIE", "\"${secret("doubao.cookie")}\"")
+        buildConfigField("String", "DOUBAO_DEVICE_ID", "\"${secret("doubao.device_id")}\"")
+        buildConfigField("String", "DOUBAO_WEB_ID", "\"${secret("doubao.web_id")}\"")
+        buildConfigField("String", "DOUBAO_ASR_KEY", "\"${secret("doubao.asr.api_key")}\"")
+        buildConfigField("String", "DOUBAO_ASR_RESOURCE_ID", "\"${secret("doubao.asr.resource_id").ifBlank { "volc.seedasr.sauc.duration" }}\"")
     }
 
     buildFeatures {

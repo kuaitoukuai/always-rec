@@ -69,3 +69,12 @@ backend/eval_results/
 *.tar
 *.tar.gz
 *.zip
+.doubao_creds.json
+
+# 对话归档笔记（个人整理，与源码无关）
+/*_ai问答.md
+
+# 转写导出与统计（含真实对话原文，禁止入库）
+backend/transcripts_all.csv
+backend/transcripts_*.jsonl
+backend/transcribe_summary.json

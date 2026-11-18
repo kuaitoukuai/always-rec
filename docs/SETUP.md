@@ -36,8 +36,11 @@
 
 | 位置 | 默认值 | 怎么改 |
 |---|---|---|
-| 手机 App | `TENCENT`（16k_zh） | App「识别引擎设置」里点选，立即生效 |
-| 后端 `backend/config.json` | `asr.backend = "tencent"` | 改回 `baidu` / `groq` / `dashscope` 即可 |
+| 手机 App | **0.6.0 起默认不做本机转写**（只归档） | 设置页「本机转写」勾选后生效；引擎仍可在「识别引擎设置」里选 |
+| 后端 `backend/config.json` | `asr.backend = "baidu"` | 改成 `tencent` / `groq` / `dashscope` 即可 |
+
+> 手机只负责录 + 传，解析默认交给电脑：这样引擎欠费/被风控不会拖停上传。
+> 想恢复"手机上看当天文字"，到设置页打开「本机转写」即可，归档逻辑不受影响。
 
 **local.properties 新增键**（均已在 `local.properties.example` 列出）：
 

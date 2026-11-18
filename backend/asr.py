@@ -267,7 +267,7 @@ class DashScopeASR:
                       主要是自动根据项目性质在业务系统的流程中提取相应的文档附件」
 
     限制：单次请求对音频时长有上限。本项目**不做切片**，而是把采集端单片
-    上限压到 2 分钟（Capture.kt 的 maxSegmentMs），从源头保证不会超限。
+    上限压到 3 分钟（Capture.kt 的 maxSegmentMs），从源头保证不会超限。
     之前注释写"超过 4 分钟会切片"是错的，实际没有实现切片，已改正。
     """
     def __init__(self, cfg: dict):
@@ -539,11 +539,18 @@ class BaiduShortASR:
             # 服务端后端繁忙 / 识别引擎出错（官方：可能原始音频质量过差），
             # 先原样重试一次，不刷 token
             return self._recognize(pcm, retried=True)
-        if err in (3301, 3303, 3307):
-            # 音频质量过差 / 引擎识别不出内容：这不是「调用失败」，必须返回空结果。
-            # 若抛异常，pipeline 会跳过且不写空缓存，同一段每次重跑都重新计费。
+        if err == 3301:
+            # 音频质量过差 / 引擎识别不出内容：这不是「调用失败」，返回空结果是诚实的结论。
             self.dropped.append((f"baidu:{err}", msg[:48]))
             return []
+        if err in (3303, 3307):
+            # 0.6.2 收紧：3303/3307 是百度服务端临时故障，**不是**「这段没人说话」。
+            # 原来这两个码和 3301 一起 return []，pipeline 会把它当有效结论写进缓存，
+            # 一次服务端抖动就等于这段永久丢失。现在抛异常，交给 pipeline 的 _failed
+            # 记账 + 5m/30m/2h/12h/24h 退避（见 pipeline.note_asr_failure）。
+            raise RuntimeError(
+                f"百度短语音识别 err_no={err} 服务端临时故障（重试一次仍失败）：{msg} sn={sn}"
+            )
         if err in (3304, 3305):
             raise RuntimeError(
                 f"百度短语音识别 err_no={err} 请求超限（QPS 或日调用量），"
@@ -860,6 +867,44 @@ class TencentRealtimeASR:
         return out
 
 
+class DoubaoBigModelASR:
+    """豆包流式语音识别大模型 2.0（火山引擎官方开放接口）。
+
+    2026-11-12 逆向豆包输入法后引入：输入法用的是同模型的私有 Frontier 网关，
+    需要 AppLog did / x-tt-token / 签名 query 与 native 二进制组包，第三方应用
+    既无法稳定复用也不应搬用。这里走官方 wss://openspeech.bytedance.com，
+    音频规格一致（16k / 单声道 / 16bit PCM），准确率来源一致（非流式重识别）。
+
+    配置：asr.doubao.api_key（或环境变量 VOLC_ASR_API_KEY）、resource_id、timeout。
+    """
+
+    def __init__(self, cfg: dict):
+        d = cfg.get("doubao", {}) or {}
+        self.api_key = (d.get("api_key") or os.environ.get("VOLC_ASR_API_KEY") or "").strip()
+        self.resource_id = d.get("resource_id") or "volc.seedasr.sauc.duration"
+        self.timeout = int(d.get("timeout", 60))
+        if not self.api_key or self.api_key == "REPLACE_ME":
+            raise ValueError(
+                "asr.doubao.api_key 未配置：火山引擎控制台 → 语音技术 → API Key 管理"
+            )
+        self.dropped: list[tuple[str, str]] = []
+
+    def transcribe(self, path: str) -> list[Segment]:
+        import doubao_asr  # 同目录模块，延迟导入避免影响其他后端
+
+        text, dur = doubao_asr.recognize_file(
+            path, self.api_key, self.resource_id, self.timeout
+        )
+        text = (text or "").strip()
+        if not text:
+            return []
+        if any(p in text for p in HALLUCINATION_PATTERNS):
+            self.dropped.append(("hallucination", text[:40]))
+            return []
+        # 一句话识别不返回逐句时间戳，整段作为一个 Segment 交给上层时间线
+        return [Segment(0.0, dur, text)]
+
+
 def build(cfg: dict) -> Transcriber:
     backend = cfg.get("backend", "local")
     if backend == "local":
@@ -872,6 +917,11 @@ def build(cfg: dict) -> Transcriber:
         return TencentRealtimeASR(cfg)
     if backend == "groq":
         return GroqWhisper(cfg)
+    if backend in ("doubao", "seed_asr", "volc_asr"):
+        return DoubaoBigModelASR(cfg)
+    if backend in ("doubao_ime", "doubao_reverse"):
+        import doubao_ime
+        return doubao_ime.DoubaoImeASR(cfg.get("doubao_ime") or {})
     raise ValueError(f"未知的 asr.backend: {backend}")
 
 
@@ -902,7 +952,10 @@ if __name__ == "__main__":
             raise SystemExit("没有可测试的 .aac，请把音频路径作为参数传入")
         clip = str(files[0])
 
-    tr = build(cfg)
+    try:
+        tr = build(cfg)
+    except ValueError as e:
+        raise SystemExit(f"配置错误：{e}") from None
     print(f"后端：{type(tr).__name__}")
     print(f"音频：{clip}")
     if isinstance(tr, BaiduShortASR):

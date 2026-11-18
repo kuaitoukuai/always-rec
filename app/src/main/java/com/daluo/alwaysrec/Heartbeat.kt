@@ -15,13 +15,14 @@ import java.util.Locale
 /**
  * 心跳上报。
  *
- * 目的很单纯：让你在电脑上就能判断手机上的录音服务还活着没有。
+ * 目的很单纯：让你在电脑上就能判断手机上的录音服务还活着没有，
+ * 以及**已经录下来的东西传到哪一步了**。
  *
- * 判断逻辑——服务在跑就每 10 分钟写一次，服务被杀心跳自然就停了。
- * 电脑端只要看"最后一次心跳距今多久"，超过 25 分钟就说明出事了。
- * 这比在手机上看通知栏可靠，因为有些 ROM 杀进程前不会告诉你。
+ * 0.6.0 起心跳不再只是"我还活着"，还带上归档口径：
+ *   todayClips / todayUploaded / pending / pendingOldestAt / lastSuccessAt / lastError
  *
- * 同时写本地和网盘：本地用于 App 内展示，网盘用于远程查看。
+ * 判断逻辑——服务在跑就每 10 分钟写一次；上传 Worker 每轮也会刷一次。
+ * 电脑端看"最后一次心跳距今多久"就知道服务是不是被杀，看 pending 就知道积压。
  */
 object Heartbeat {
 
@@ -33,7 +34,45 @@ object Heartbeat {
         val charging: Boolean,
     )
 
-    /** 采集一次并上报。 */
+    /**
+     * 心跳 JSON。上传 Worker 和定时心跳共用同一份口径，
+     * 免得"手机上显示传完了、电脑上看到还是三天前"这种对不上的情况。
+     */
+    fun payload(ctx: Context, recording: Boolean = RecorderService.running): ByteArray {
+        val a = Archive.snapshot(ctx)
+        val now = System.currentTimeMillis()
+        val json = JSONObject().apply {
+            put("ts", now)
+            put("time", SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(now)))
+            // 设备身份：多台手机同时上报时，电脑端靠这几个字段区分
+            put("device", DeviceInfo.folder(ctx))
+            put("device_id", DeviceInfo.id(ctx))
+            put("alias", DeviceInfo.alias(ctx) ?: "")
+            put("model", DeviceInfo.model())
+            put("recording", recording)
+
+            // 归档口径
+            put("todayClips", a.todayClips)
+            put("todaySeconds", a.todaySeconds)
+            put("todayBytes", a.todayBytes)
+            put("todayUploaded", a.todayUploaded)
+            put("pending", a.pendingClips)
+            put("pendingBytes", a.pendingBytes)
+            put("pendingOldestAt", a.pendingOldestAt)
+            put("doneClips", a.doneClips)
+            put("lastSuccessAt", a.lastSuccessAt)
+            put("lastError", a.lastError)
+
+            put("battery", batteryPercent(ctx))
+            put("charging", isCharging(ctx))
+            put("phoneAsr", AsrSettings.phoneTranscribeEnabled(ctx))
+            put("app", "AlwaysRec")
+            put("version", BuildConfig.VERSION_NAME)
+        }
+        return json.toString().toByteArray(Charsets.UTF_8)
+    }
+
+    /** 采集一次并上报（服务活着时每 10 分钟一次）。 */
     suspend fun beat(ctx: Context, recording: Boolean, pending: Int): Snapshot =
         withContext(Dispatchers.IO) {
             val snap = Snapshot(
@@ -44,33 +83,19 @@ object Heartbeat {
                 charging = isCharging(ctx),
             )
 
-            val json = JSONObject().apply {
-                put("ts", snap.ts)
-                put(
-                    "time",
-                    SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(snap.ts)),
+            val bytes = payload(ctx, recording)
+
+            // 本地留一份，App 内可以直接读（断网时也有最近一次状态）
+            runCatching {
+                File(ctx.filesDir, "status.json").writeText(
+                    String(bytes, Charsets.UTF_8),
+                    Charsets.UTF_8,
                 )
-                // 设备身份：多台手机同时上报时，电脑端靠这几个字段区分
-                put("device", DeviceInfo.folder(ctx))
-                put("device_id", DeviceInfo.id(ctx))
-                put("alias", DeviceInfo.alias(ctx) ?: "")
-                put("model", DeviceInfo.model())
-                put("recording", snap.recording)
-                put("pending", snap.pending)
-                put("battery", snap.battery)
-                put("charging", snap.charging)
-                put("app", "AlwaysRec")
-                put("version", BuildConfig.VERSION_NAME)
             }
 
-            // 本地留一份，App 内可以直接读
+            // 上传网盘，电脑端靠这个判断。失败不排队：下一轮上传或下一次心跳会覆盖。
             runCatching {
-                File(ctx.filesDir, "status.json").writeText(json.toString(), Charsets.UTF_8)
-            }
-
-            // 上传网盘，电脑端靠这个判断
-            runCatching {
-                Uploader.current(ctx)?.uploadStatus(json.toString().toByteArray(Charsets.UTF_8))
+                Uploader.current(ctx)?.uploadStatus(bytes)
             }
 
             snap

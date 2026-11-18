@@ -6,12 +6,18 @@ import android.os.Bundle
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
+import android.text.Spannable
+import android.text.SpannableStringBuilder
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -44,6 +50,13 @@ class SummaryActivity : AppCompatActivity() {
     private lateinit var timelineTitle: TextView
     private lateinit var summaryBox: LinearLayout
     private lateinit var timelineBox: LinearLayout
+
+    /** 时间线一次最多渲染多少条：上千个 View 会直接卡住，先用单 TextView + 分页。 */
+    private var showCount = 60
+    private var renderedDay: String = ""
+
+    /** 一天几百个 txt，逐个读会卡主线程；先后台读进内存，界面先出骨架。 */
+    private val dayCache = HashMap<String, List<Transcript>>()
     private lateinit var statsBox: LinearLayout
     private lateinit var emptyHint: TextView
     private lateinit var prevBtn: TextView
@@ -88,8 +101,10 @@ class SummaryActivity : AppCompatActivity() {
     }
 
     private fun refreshDays() {
-        // 本地转写 + 已同步的电脑结果，两种日期都要能翻到
-        val merged = (store.availableDays() + store.remoteDays()).distinct().sortedDescending()
+        dayCache.clear()
+        // 本地转写 + 已同步的电脑结果 + 只录了还没解析的日期，三种都要能翻到
+        val merged = (store.availableDays() + store.remoteDays() + Spool(this).days())
+            .distinct().sortedDescending()
         days = if (merged.isEmpty()) listOf(day) else merged
         if (day !in days) day = days.first()
     }
@@ -117,6 +132,26 @@ class SummaryActivity : AppCompatActivity() {
         prevBtn.isClickable = canPrev
         nextBtn.isClickable = canNext
 
+        val cached = dayCache[day]
+        if (cached == null) {
+            summaryBox.removeAllViews()
+            timelineBox.removeAllViews()
+            timelineBox.addView(TextView(this).apply {
+                text = "正在加载…"
+                textSize = 14f
+                setTextColor(Color.parseColor("#999999"))
+                setPadding(0, 24, 0, 24)
+            })
+            lifecycleScope.launch {
+                val items = withContext(Dispatchers.IO) {
+                    runCatching { store.byDay(day) }.getOrDefault(emptyList())
+                }
+                dayCache[day] = items
+                render()
+            }
+            return
+        }
+
         summaryBox.removeAllViews()
         timelineBox.removeAllViews()
 
@@ -124,20 +159,36 @@ class SummaryActivity : AppCompatActivity() {
         renderStats(remote)
 
         // 时间倒序：最新的在最上面，符合"看刚才发生了什么"的习惯
-        val localItems = store.byDay(day).sortedByDescending { it.start }
+        val localItems = cached.sortedByDescending { it.start }
         val remoteTimeline = remote?.optJSONArray("timeline")
         val hasRemote = remoteTimeline != null && remoteTimeline.length() > 0
 
         if (localItems.isEmpty() && !hasRemote) {
+            val st = Spool(this).statsForDay(day)
             emptyHint.visibility = TextView.VISIBLE
-            emptyHint.text = if (LocalConfig.canTranscribeLocally) {
-                "这一天还没有可显示的内容。\n\n" +
-                    "录音封片后会在本机自动识别（百度短语音），联网时几秒到几十秒就能看到；" +
-                    "没网的片段会排队，等下次联网自动补上。"
-            } else {
-                "这一天还没有可显示的内容。\n\n" +
-                    "本机没有配置语音识别凭据，无法本地转写；" +
-                    "可在电脑上跑 pipeline 后点右上角「同步」把结果拉过来。"
+            emptyHint.text = when {
+                st.clips > 0 && !AsrSettings.phoneTranscribeEnabled(this) ->
+                    "这一天录了 ${st.clips} 段（${st.seconds / 60} 分钟），" +
+                        "其中 ${st.uploadedClips} 段已上传到网盘。\n\n" +
+                        "0.6.0 起手机只负责归档，不做本机转写 —— 录音在网盘上，" +
+                        "文字可以在电脑端解析；想在本机看文字，到「设置 → 本机转写」打开。"
+
+                // 录到了但一句都没解析出来 —— 这时候最该说清原因，别让用户以为录音丢了
+                st.clips > 0 ->
+                    "这一天录了 ${st.clips} 段，但没有任何一段解析成功。\n\n" +
+                        AsrSettings.lastFailure(this)?.let { "最近一次失败：$it\n\n" }.orEmpty() +
+                        "音频都还在手机里（${st.uploadedClips} 段已上传），" +
+                        "切到可用引擎（设置 → 识别引擎 → 百度）后，接 WiFi 会自动补解析。"
+
+                LocalConfig.canTranscribeLocally ->
+                    "这一天还没有可显示的内容。\n\n" +
+                        "录音封片后会在本机自动识别（百度短语音），联网时几秒到几十秒就能看到；" +
+                        "没网的片段会排队，等下次联网自动补上。"
+
+                else ->
+                    "这一天还没有可显示的内容。\n\n" +
+                        "本机没有配置语音识别凭据，无法本地转写；" +
+                        "可在电脑上跑 pipeline 后点右上角「同步」把结果拉过来。"
             }
             return
         }
@@ -151,17 +202,45 @@ class SummaryActivity : AppCompatActivity() {
         // ---- 时间线 ----
         timelineTitle.text = if (hasRemote) "时间线 · 电脑解析" else "时间线 · 手机解析"
 
+        // 单 TextView + Spannable：原来每条建 3 个 View，一天几百条直接卡死
+        val pairs = ArrayList<Pair<String, String>>()
         if (hasRemote) {
-            // 后端按时间正序给，这里倒序展示
             for (i in remoteTimeline!!.length() - 1 downTo 0) {
                 val o = remoteTimeline.optJSONObject(i) ?: continue
-                addTimelineRow(o.optString("t"), o.optString("text"), pad, density)
+                pairs.add(o.optString("t") to o.optString("text"))
             }
         } else {
             val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
-            for (t in localItems) {
-                addTimelineRow(timeFmt.format(Date(t.start)), t.text, pad, density)
-            }
+            for (t in localItems) pairs.add(timeFmt.format(Date(t.start)) to t.text)
+        }
+
+        if (renderedDay != day) {
+            showCount = 60
+            renderedDay = day
+        }
+
+        val sb = SpannableStringBuilder()
+        for ((tm, tx) in pairs.take(showCount)) {
+            if (tx.isBlank()) continue
+            val st = sb.length
+            sb.append(tm).append("\n")
+            sb.setSpan(ForegroundColorSpan(Color.parseColor("#999999")), st, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(RelativeSizeSpan(0.82f), st, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.append(tx).append("\n\n")
+        }
+        timelineBox.addView(TextView(this).apply {
+            text = sb
+            textSize = 14f
+            setTextColor(Color.parseColor("#222222"))
+            setLineSpacing(0f, 1.4f)
+            setTextIsSelectable(true)
+        })
+        if (pairs.size > showCount) {
+            timelineBox.addView(Button(this).apply {
+                text = "加载更早的 ${minOf(60, pairs.size - showCount)} 条（共 ${pairs.size} 条）"
+                isAllCaps = false
+                setOnClickListener { showCount += 60; render() }
+            })
         }
     }
 
@@ -367,7 +446,12 @@ class SummaryActivity : AppCompatActivity() {
             listOf(
                 Metric("采集片段", "${s.clips}", "段"),
                 Metric("录音时长", fmtDuration(s.seconds)),
-                Metric("已解析", "$parsed/${s.clips}"),
+                if (AsrSettings.phoneTranscribeEnabled(this)) {
+                    Metric("已解析", "$parsed/${s.clips}")
+                } else {
+                    // 只归档模式下，"已上传"才是真正该盯的数字
+                    Metric("已上传", "${s.uploadedClips}/${s.clips}")
+                },
             ),
         )
         addStatsRow(
@@ -376,6 +460,18 @@ class SummaryActivity : AppCompatActivity() {
                 Metric("音频体积", fmtBytes(s.bytes)),
             ),
         )
+
+        // 转人工的片段必须显式说出来：它们既不在「已解析」里，也不会再自动重试，
+        // 不说明就会被当成「录音丢了」（0.6.1 就是这么静默丢内容的）。
+        val stuck = TranscriptionRetry.failedCount(this)
+        if (stuck > 0) {
+            statsBox.addView(TextView(this).apply {
+                text = "全机另有 $stuck 段转写连续失败、已暂停自动重试（设置页可重新排队）"
+                textSize = 11f
+                setTextColor(Color.parseColor("#D9534F"))
+                setPadding(0, 0, 0, (8 * resources.displayMetrics.density).toInt())
+            })
+        }
     }
 
     private fun addStatsRow(items: List<Metric>) {

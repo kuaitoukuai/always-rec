@@ -43,6 +43,8 @@ object LocalAsr {
                 BaiduAsr.AsrResult(a.ok, a.text, a.note)
             }
             AsrEngine.GROQ -> GroqAsr.transcribe(ctx, audio)
+            AsrEngine.DOUBAO -> DoubaoAsr.transcribe(ctx, audio)
+            AsrEngine.DOUBAO_WEB -> DoubaoWebAsr.transcribe(ctx, audio)
         }
         if (r.ok) AsrSettings.clearFailure(ctx)
         else AsrSettings.markFailed(ctx, engine, r.note)

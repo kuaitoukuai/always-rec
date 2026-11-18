@@ -11,6 +11,9 @@ import android.content.Context
  * 2026-11-12 起默认引擎改为百度：腾讯 5 小时免费额度已经跑完（握手 4004），
  * 百度短语音按次计费、免费 5 万次，一天几百片够用很久。腾讯仍保留在列表里，
  * 等控制台开通后付费、或要大模型引擎时随时可以切回去。
+ *
+ * 2026-11-12 新增 DOUBAO：逆向豆包输入法后引入的同源大模型引擎（Seed ASR 2.0），
+ * 走火山引擎官方开放接口；未填 X-Api-Key 时不会改变任何既有回落行为。
  */
 enum class AsrEngine(val key: String, val label: String, val note: String) {
     TENCENT(
@@ -38,6 +41,18 @@ enum class AsrEngine(val key: String, val label: String, val note: String) {
         "Groq Whisper",
         "可用 prompt 传业务专名，large-v3 准确率最高\n需境外代理，且要防提示词复读（实验性）",
     ),
+    DOUBAO(
+        "doubao",
+        "豆包大模型 ASR（Seed ASR 2.0）",
+        "与豆包输入法同源模型 · 官方开放接口 · 16k 单声道 PCM\n" +
+            "封片后非流式重识别，中文/方言准确率高；需火山 X-Api-Key",
+    ),
+    DOUBAO_WEB(
+        "doubao_web",
+        "豆包 · 网页版（流式，默认）",
+        "走 samantha 网页链路，裸 PCM 流式，凭据已内置\n" +
+            "单会话约 16 秒上限 → 自动按 13 秒切段拼接；有软限流，失败可切百度",
+    ),
     ;
 
     companion object {
@@ -57,8 +72,8 @@ enum class AsrEngine(val key: String, val label: String, val note: String) {
  */
 object AsrSettings {
 
-    /** 出厂默认：走百度免费额度（腾讯免费额度 2026-11 已耗尽，返回 4004）。 */
-    val DEFAULT = AsrEngine.BAIDU
+    /** 出厂默认：豆包网页版流式（凭据编译期内置）；不可用时自动回落百度。 */
+    val DEFAULT = AsrEngine.DOUBAO_WEB
 
     /** 回落顺序：选中的引擎不可用时，按这个顺序找第一个能用的。 */
     private val FALLBACK = listOf(
@@ -67,17 +82,41 @@ object AsrSettings {
         AsrEngine.TENCENT,
         AsrEngine.QWEN,
         AsrEngine.GROQ,
+        // 放最后：没配凭据时不影响原有回落链；用户主动选中并配好才生效
+        AsrEngine.DOUBAO_WEB,
+        AsrEngine.DOUBAO,
     )
 
     private const val PREFS = "asr_settings"
     private const val K_ENGINE = "engine"
+    private const val K_PHONE_ASR = "phone_asr_enabled"
     private const val K_MIGRATED = "default_migrated_to_baidu"
     private const val K_TENCENT_MODEL = "tencent_engine"
     private const val K_FAIL_ENGINE = "fail_engine"
+    private const val K_FAIL_NOTE = "fail_note"
     private const val K_FAIL_AT = "fail_at"
     private const val SUPPRESS_MS = 30 * 60 * 1000L
 
     private fun sp(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    // ------------------------------------------------------------------ 手机端转写开关
+
+    /**
+     * 手机端要不要自己做转写。
+     *
+     * 0.6.0 起默认 **关闭**。理由不是省电，而是把两件事彻底分开：
+     *   - 归档（录 + 传）必须无条件可靠；
+     *   - 解析可以晚、可以换引擎、可以在电脑上重跑。
+     * 手机端转写会把每段音频按 55 秒再切、把 PCM 传 4 倍体积，
+     * 还曾经因为引擎被风控而把整条上传链拖停（11-13 到 11-15 的积压）。
+     * 想恢复旧行为，在设置页打开即可，归档逻辑不受影响。
+     */
+    fun phoneTranscribeEnabled(ctx: Context): Boolean =
+        sp(ctx).getBoolean(K_PHONE_ASR, false)
+
+    fun setPhoneTranscribeEnabled(ctx: Context, enabled: Boolean) {
+        sp(ctx).edit().putBoolean(K_PHONE_ASR, enabled).apply()
+    }
 
     // ------------------------------------------------------------------ 选择
 
@@ -111,17 +150,39 @@ object AsrSettings {
      * 只抑制 30 分钟，恢复后自动重新参与。
      */
     fun markFailed(ctx: Context, engine: AsrEngine, note: String) {
-        val fatal = listOf("欠费", "Arrearage", "401", "403", "4005", "未配置", "API Key", "无效", "Key")
+        // 710022002 = 豆包服务端风控拦截（message 就是 "block"）。实测账号级封禁会持续数天，
+        // 不像 671000003 那样几十秒就恢复，所以必须按致命错误降权，否则每个片段都白撞一次。
+        val fatal = listOf(
+            "欠费", "Arrearage", "401", "403", "4005", "未配置", "API Key", "无效", "Key",
+            "710022002",
+        )
         if (fatal.any { note.contains(it, ignoreCase = true) }) {
             sp(ctx).edit()
                 .putString(K_FAIL_ENGINE, engine.key)
+                .putString(K_FAIL_NOTE, note.take(120))
                 .putLong(K_FAIL_AT, System.currentTimeMillis())
                 .apply()
         }
     }
 
+    /**
+     * 最近一次致命失败的说明（引擎 · 时间 · 原因）。
+     * 给「今日记录」空态用：那天明明录了却一句没有，得说清是被哪条链路卡的。
+     */
+    fun lastFailure(ctx: Context): String? {
+        val s = sp(ctx)
+        val key = s.getString(K_FAIL_ENGINE, null) ?: return null
+        val at = s.getLong(K_FAIL_AT, 0L)
+        if (System.currentTimeMillis() - at > SUPPRESS_MS * 4) return null
+        val label = AsrEngine.from(key)?.label ?: key
+        val note = s.getString(K_FAIL_NOTE, "").orEmpty()
+        val hhmm = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US)
+            .format(java.util.Date(at))
+        return listOf(label, hhmm, note).filter { it.isNotBlank() }.joinToString(" · ")
+    }
+
     fun clearFailure(ctx: Context) {
-        sp(ctx).edit().remove(K_FAIL_ENGINE).remove(K_FAIL_AT).apply()
+        sp(ctx).edit().remove(K_FAIL_ENGINE).remove(K_FAIL_AT).remove(K_FAIL_NOTE).apply()
     }
 
     private fun isSuppressed(ctx: Context, e: AsrEngine): Boolean {
@@ -176,6 +237,14 @@ object AsrSettings {
     fun groqModel(ctx: Context) = pick(ctx, "groq_model", DEFAULT_GROQ_MODEL).ifBlank { DEFAULT_GROQ_MODEL }
     fun groqPrompt(ctx: Context) = pick(ctx, "groq_prompt", DEFAULT_GROQ_PROMPT)
 
+    /** 火山引擎 X-Api-Key（新版控制台只需这一个）。 */
+    fun doubaoKey(ctx: Context) = pick(ctx, "doubao_key", LocalConfig.DOUBAO_ASR_KEY)
+
+    /** 资源包 ID：小时版 duration / 并发版 concurrent，模型 1.0 为 bigasr。 */
+    fun doubaoResourceId(ctx: Context) =
+        pick(ctx, "doubao_resource_id", LocalConfig.DOUBAO_ASR_RESOURCE_ID)
+            .ifBlank { "volc.seedasr.sauc.duration" }
+
     /** 只放名词短语，不写指令句 —— 指令句会被 Whisper 原样复读成转写结果。 */
     const val DEFAULT_GROQ_MODEL = "whisper-large-v3"
     const val DEFAULT_GROQ_PROMPT =
@@ -193,6 +262,8 @@ object AsrSettings {
 
         AsrEngine.QWEN -> aliyunKey(ctx).isNotBlank()
         AsrEngine.GROQ -> groqKey(ctx).isNotBlank()
+        AsrEngine.DOUBAO -> doubaoKey(ctx).isNotBlank()
+        AsrEngine.DOUBAO_WEB -> LocalConfig.hasDoubaoWeb
     }
 
     fun available(ctx: Context): Boolean = effective(ctx) != null
@@ -203,6 +274,8 @@ object AsrSettings {
         e == AsrEngine.GROQ -> "缺 API Key（且需代理）"
         e == AsrEngine.QWEN -> "缺 DashScope Key"
         e == AsrEngine.TENCENT -> "缺 AppID / SecretId / SecretKey"
+        e == AsrEngine.DOUBAO -> "缺火山 X-Api-Key"
+        e == AsrEngine.DOUBAO_WEB -> "缺 Cookie（local.properties → doubao.cookie）"
         else -> "缺百度 API Key / Secret Key"
     }
 
@@ -227,5 +300,12 @@ object AsrSettings {
             "groq_model" to "模型（默认 whisper-large-v3）",
             "groq_prompt" to "业务专名提示词（留空=用内置）",
         )
+        AsrEngine.DOUBAO -> listOf(
+            "doubao_key" to "火山 X-Api-Key（语音技术 → API Key 管理）",
+            "doubao_resource_id" to "资源 ID（默认 volc.seedasr.sauc.duration）",
+        )
+
+        // 凭据编译期内置（local.properties），不在这里填
+        AsrEngine.DOUBAO_WEB -> emptyList()
     }
 }

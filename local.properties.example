@@ -30,3 +30,9 @@ tencent.asr.secret_key=
 # 代理填 host:port，例如 192.168.1.5:7897；也可以在 App 设置页里填
 groq.key=
 groq.proxy=
+
+# 火山引擎 · 豆包流式语音识别大模型 2.0（Seed ASR，与豆包输入法同源）
+# 控制台 → 语音技术 → API Key 管理；新版控制台只需一个 X-Api-Key
+# resource_id：小时版 volc.seedasr.sauc.duration / 并发版 volc.seedasr.sauc.concurrent
+doubao.asr.api_key=
+doubao.asr.resource_id=volc.seedasr.sauc.duration

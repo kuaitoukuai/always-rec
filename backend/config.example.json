@@ -7,6 +7,11 @@
   },
   "asr": {
     "backend": "baidu",
+    "doubao": {
+      "api_key": "REPLACE_ME",
+      "resource_id": "volc.seedasr.sauc.duration",
+      "timeout": 60
+    },
     "baidu": {
       "app_id": "REPLACE_ME",
       "api_key": "REPLACE_ME",
