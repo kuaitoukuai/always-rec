@@ -99,8 +99,28 @@ class WatchdogWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
 
     override suspend fun doWork(): Result {
         val ctx = applicationContext
+
+        /*
+         * 夜间静默时段内一律不提醒。
+         * 这段时间「没有心跳、没有新片段」是用户自己设的（0.7.0 夜间静默），
+         * 半夜弹一条「录音已停止」只会把人吵醒，还会让人以为功能出错了。
+         * 真出问题的话，静默一结束、下一轮 Worker 就会照常提醒。
+         */
+        if (QuietHours.isQuietNow(ctx)) return Result.success()
+
+        // 用户亲手按过「停止录音」：这不是故障，别按小时提醒他。
+        if (RecorderService.userStopped(ctx)) return Result.success()
+
         val last = Spool(ctx).lastActivityAt()
-        val silentFor = if (last > 0) System.currentTimeMillis() - last else Long.MAX_VALUE
+
+        /*
+         * 静默刚结束的那个早上，last 还停在昨晚 22 点多，
+         * 直接用 now - last 会算成「9 小时没录到内容」而误报。
+         * 这里把基线抬到最近一个静默边界（也就是今早的结束点），
+         * 让「多久没录到东西」只统计该录音的那段时间。
+         */
+        val baseline = maxOf(last, QuietHours.lastBoundary(ctx) ?: 0L)
+        val silentFor = if (baseline > 0) System.currentTimeMillis() - baseline else Long.MAX_VALUE
 
         val problem = when {
             !RecorderService.running ->

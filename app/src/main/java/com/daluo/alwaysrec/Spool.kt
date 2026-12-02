@@ -171,8 +171,19 @@ class Spool(context: Context, private val keepDays: Int = 3) {
         if (success) p.setProperty("uploaded", "true")
         metaFile.outputStream().use { p.store(it, null) }
         if (success && meta.audio.exists()) {
-            meta.audio.renameTo(File(doneDir, meta.audio.name))
-            metaFile.renameTo(File(doneDir, metaFile.name))
+            // 只有两个文件都搬进 done 才算迁移完成；任一步失败要把已搬的搬回 pending，
+            // 并把 uploaded 标回 false，保证片段仍留在待上传队列里，下一轮可重试。
+            val doneAudio = File(doneDir, meta.audio.name)
+            val doneMeta = File(doneDir, metaFile.name)
+            val audioMoved = meta.audio.renameTo(doneAudio)
+            val metaMoved = if (audioMoved) metaFile.renameTo(doneMeta) else false
+            if (!audioMoved || !metaMoved) {
+                // 回滚：音频成功、meta 失败是常见组合（done 下同名残留等）
+                if (audioMoved) doneAudio.renameTo(meta.audio)
+                if (metaMoved) doneMeta.renameTo(metaFile)
+                p.setProperty("uploaded", "false")
+                runCatching { metaFile.outputStream().use { out -> p.store(out, null) } }
+            }
         }
     }
 

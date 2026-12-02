@@ -8,6 +8,10 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 夜间静默：07:00 准点恢复录音要靠 RTC_WAKEUP 精确闹钟。
+         Android 12+ 用 SCHEDULE_EXACT_ALARM（用户可撤销），拿不到时
+         QuietAlarm 会自动退回 setAndAllowWhileIdle，不会因此不恢复。 -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <!-- 注意：这里刻意不声明 RECEIVE_BOOT_COMPLETED。
          Android 14+ 明确禁止 BOOT_COMPLETED 启动 microphone 类型前台服务，
          声明了也用不上，反而会让用户误以为能开机自启。 -->
@@ -59,6 +63,16 @@
             android:name=".RecorderService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+
+        <!-- 夜间静默的边界闹钟（23:00 停 / 07:00 开）。只接收自己的 action，
+             不导出，外部应用无法触发。 -->
+        <receiver
+            android:name=".QuietReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.daluo.alwaysrec.action.QUIET_TICK" />
+            </intent-filter>
+        </receiver>
 
     </application>
 

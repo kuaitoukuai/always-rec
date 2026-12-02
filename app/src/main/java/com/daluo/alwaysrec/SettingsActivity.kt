@@ -169,6 +169,92 @@ class SettingsActivity : AppCompatActivity() {
             setPadding(0, 10, 0, 0)
         })
 
+        // ---- 夜间静默（0.7.0）----
+        root.addView(TextView(this).apply {
+            text = "夜间静默（省电）"
+            textSize = 17f
+            setTextColor(Color.parseColor("#222222"))
+            setPadding(0, pad, 0, 6)
+        })
+        root.addView(TextView(this).apply {
+            text = "晚上这段时间不用录音：到点自动释放麦克风、停掉心跳和实时文字，" +
+                "第二天到点自动恢复，不用手动点。静默中耗电与「App 关掉」基本一致。\n" +
+                "⚠️ 不是退出进程 —— Android 14+ 禁止后台自己启动麦克风，" +
+                "真退出了早上就叫不回来，所以这里保留一个几乎不耗电的常驻服务。"
+            textSize = 12f
+            setTextColor(Color.parseColor("#8A90A0"))
+            setPadding(0, 0, 0, 6)
+        })
+        root.addView(android.widget.CheckBox(this).apply {
+            text = "启用夜间静默（默认 23:00 → 07:00）"
+            isChecked = QuietHours.enabled(this@SettingsActivity)
+            setOnCheckedChangeListener { _, v ->
+                QuietHours.setEnabled(this@SettingsActivity, v)
+                RecorderService.recheckQuiet(this@SettingsActivity)
+                refresh()
+            }
+        })
+        if (QuietHours.enabled(this)) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(Button(this).apply {
+                text = "开始 ${QuietHours.hhmm(QuietHours.startMin(this@SettingsActivity))}"
+                isAllCaps = false
+                setOnClickListener {
+                    showTimePicker(QuietHours.startMin(this@SettingsActivity)) { min ->
+                        QuietHours.setStart(this@SettingsActivity, min)
+                        RecorderService.recheckQuiet(this@SettingsActivity)
+                        lastResult = "静默开始时间已改为 ${QuietHours.hhmm(min)}。"
+                        refresh()
+                    }
+                }
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(Button(this).apply {
+                text = "结束 ${QuietHours.hhmm(QuietHours.endMin(this@SettingsActivity))}"
+                isAllCaps = false
+                setOnClickListener {
+                    showTimePicker(QuietHours.endMin(this@SettingsActivity)) { min ->
+                        QuietHours.setEnd(this@SettingsActivity, min)
+                        RecorderService.recheckQuiet(this@SettingsActivity)
+                        lastResult = "静默结束时间已改为 ${QuietHours.hhmm(min)}，" +
+                            "到点自动开始录音。"
+                        refresh()
+                    }
+                }
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            root.addView(row)
+            root.addView(TextView(this).apply {
+                val now = if (QuietHours.isQuietNow(this@SettingsActivity)) "现在正在静默中" else "现在不在静默时段"
+                val until = QuietHours.millisUntilEnd(this@SettingsActivity)
+                val extra = if (until != null) {
+                    "，还有 ${until / 60_000} 分钟恢复录音"
+                } else {
+                    ""
+                }
+                text = "当前：${QuietHours.describe(this@SettingsActivity)} · $now$extra"
+                textSize = 12.5f
+                setTextColor(
+                    Color.parseColor(
+                        if (QuietHours.isQuietNow(this@SettingsActivity)) "#B8730B" else "#0B8A57",
+                    ),
+                )
+                setPadding(0, 6, 0, 6)
+            })
+            if (!QuietAlarm.canScheduleExact(this)) {
+                root.addView(TextView(this).apply {
+                    text = "系统未允许「精确闹钟」：早上恢复可能晚几分钟（不会不恢复）。" +
+                        "想要准点，可在系统设置里给本应用允许精确闹钟。"
+                    textSize = 11.5f
+                    setTextColor(Color.parseColor("#B8730B"))
+                    setPadding(0, 0, 0, 4)
+                })
+                root.addView(Button(this).apply {
+                    text = "去系统设置允许精确闹钟"
+                    isAllCaps = false
+                    setOnClickListener { RomHelper.openExactAlarmSettings(this@SettingsActivity) }
+                })
+            }
+        }
+
         // ---- 运行与维护（从首页移过来，首页只留核心操作）----
         root.addView(TextView(this).apply {
             text = "运行与维护"
@@ -315,6 +401,16 @@ class SettingsActivity : AppCompatActivity() {
             .show()
     }
 
+    /** 24 小时制时间选择（夜间静默的开始/结束点）。 */
+    private fun showTimePicker(currentMinuteOfDay: Int, onPicked: (Int) -> Unit) {
+        android.app.TimePickerDialog(
+            this,
+            { _, hour, minute -> onPicked(hour * 60 + minute) },
+            currentMinuteOfDay / 60,
+            currentMinuteOfDay % 60,
+            true,
+        ).show()
+    }
     // ------------------------------------------------------------------ 实测
 
     private fun runTest() {

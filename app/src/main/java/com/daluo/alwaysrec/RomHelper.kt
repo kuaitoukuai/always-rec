@@ -62,6 +62,34 @@ object RomHelper {
         }.getOrDefault(false)
     }
 
+    /**
+     * 打开「允许精确闹钟」的系统页面（0.7.0 夜间静默需要它准点唤醒）。
+     *
+     * Android 12+ 上 `SCHEDULE_EXACT_ALARM` 默认授予，但 Android 13 起多数机型默认关闭，
+     * 且部分 ROM 会直接砍掉这个页面。拿不到精确闹钟时 [QuietAlarm] 会退回
+     * `setAndAllowWhileIdle`（允许晚几分钟，但一定会响），所以这里只是"更好"，不是"必须"。
+     */
+    fun openExactAlarmSettings(ctx: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        val page = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM)
+            .setData(Uri.parse("package:${ctx.packageName}"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (runCatching { ctx.startActivity(page); true }.getOrDefault(false)) return true
+
+        val plain = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (runCatching { ctx.startActivity(plain); true }.getOrDefault(false)) return true
+
+        return runCatching {
+            ctx.startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    .setData(Uri.parse("package:${ctx.packageName}"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            true
+        }.getOrDefault(false)
+    }
+
     /** 申请忽略电池优化。系统会弹一个确认框，必须用户手动同意。 */
     fun requestIgnoreBatteryOptimization(activity: Activity) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return

@@ -34,6 +34,7 @@ T+n+k    ┐（说满 3 分钟则无缝 open 下一段，不回到 idle，不丢
                  ↓ BaiduAsr：POST vop.baidu.com（裸 PCM，按 58s 切片）
                  ↓ 写 transcripts/<id>.txt，排进补传队列
 T+m      心跳（每 10 分钟）：写本地 status.json + 上传网盘 _状态/<设备名>.json
+         （0.7.0 起夜间静默时段不发：一晚上 48 次唤醒纯白耗电）
 ```
 
 > **0.6.0：归档优先，解析可选。** 手机只负责录 + 传，本机转写默认关闭；
@@ -99,9 +100,28 @@ FF F1  60  40  [len>>11]  [len & 7 << 5 | 1F]  FC
 
 | 协程 | 周期 | 职责 |
 |---|---|---|
-| `captureLoop` | 持续 | 读 AudioRecord，喂 SegmentEngine，异常自愈重开 |
+| `recordLoop` → `recordOnce` | 持续 | 读 AudioRecord，喂 SegmentEngine，异常自愈重开 |
 | `heartbeatJob` | 10 分钟 | 上报状态，用于远程判断存活 |
 | `NetworkCallback` | 事件驱动 | 连上 WiFi 即触发上传 |
+
+**夜间静默（0.7.0）：两种相位轮流**
+
+```
+recordLoop:
+  ┌─ isQuietNow()? ──是──→ enterQuiet()  释放 AudioRecord、停心跳/实时文字
+  │                        awaitQuietEnd()  ← 闹钟广播 complete 掉闸门
+  │                        exitQuiet()      重开麦、补一次心跳
+  └─ 否 ─→ recordOnce()   读帧；每约 1 秒看一次表，到点收尾后回到上面
+```
+
+为什么不是「到点 stopSelf」：Android 14+ 禁止后台启动 microphone 类型前台服务，
+`stopSelf` 之后 07:00 就没有合法途径再开麦。服务活着、只把麦克风放掉，
+才能既省电（audioserver 的 wakelock 随 `AudioRecord.release()` 一起释放）又准时恢复。
+
+`awaitQuietEnd()` 等的是 `CompletableDeferred` 闸门而不是 `delay()` 轮询：
+静默期间 CPU 深度休眠，`delay()` 的定时器会跟着冻住，只有 `RTC_WAKEUP` 闹钟
+（`QuietAlarm`）能把进程叫醒，广播到达后 `complete()` 让挂起的协程立刻继续。
+`withTimeoutOrNull(10 分钟)` 只是 ROM 吞闹钟时的兜底。
 
 **为什么 `START_NOT_STICKY`**
 

@@ -22,6 +22,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var queueView: TextView
     private lateinit var archiveView: TextView
     private lateinit var engineView: TextView
+    private lateinit var quietView: TextView
     private lateinit var liveView: TextView
     private lateinit var liveBox: ScrollView
     private lateinit var liveStatus: TextView
@@ -32,7 +33,16 @@ class MainActivity : AppCompatActivity() {
     private var lastArchiveAt = 0L
 
     private val permLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
+            // 首次安装：授权框一关就自动开录，别让用户再找一次按钮
+            if (granted[Manifest.permission.RECORD_AUDIO] == true &&
+                !RecorderService.running &&
+                !RecorderService.userStopped(this) &&
+                !QuietHours.isQuietNow(this)
+            ) {
+                RecorderService.start(this, manual = false)
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -45,6 +55,17 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 RecorderService.state.collect { render(it) }
+            }
+        }
+
+        // 夜间静默期间状态流是静止的，但「还有多久恢复」需要跟着走；
+        // 30 秒刷一次足够，别让 UI 变成耗电大户。
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    render(RecorderService.state.value)
+                    kotlinx.coroutines.delay(30_000)
+                }
             }
         }
 
@@ -69,6 +90,7 @@ class MainActivity : AppCompatActivity() {
         askPermissions()
         UploadWorker.schedule(this)
         Watchdog.schedule(this)
+        QuietAlarm.reschedule(this)
         // 只有显式打开"本机转写"才补排；默认归档优先，不碰 ASR
         if (AsrSettings.phoneTranscribeEnabled(this)) TranscribeWorker.enqueue(this)
     }
@@ -76,11 +98,37 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         LiveText.setForeground(true)
+
+        /*
+         * 打开 App 就自动接着录（0.7.0）。
+         *
+         * 夜里静默期间不自动开（那是用户设的休息时间），
+         * 但白天从后台被清掉、或者早上一打开，就别再让用户多按一次 ——
+         * 这个 App 的定位本来就是"装上就一直录"。
+         * 用户亲手按过「停止录音」的（userStopped），尊重这个决定，不自动重启。
+         */
+        if (!RecorderService.running &&
+            !RecorderService.userStopped(this) &&
+            !QuietHours.isQuietNow(this)
+        ) {
+            RecorderService.start(this, manual = false)
+        }
+
         refreshQueue()
         refreshEngine()
         refreshArchive()
         refreshCloudButton()
+        refreshQuiet()
         render(RecorderService.state.value)
+
+        /*
+         * 服务是异步起来的：onResume 这一刻 [RecorderService.running] 还是 false，
+         * 状态流又没有变化（false → false 不发射），页面会一直停在「已停止」。
+         * 起服务后补两次刷新，让状态和按钮文案跟上真实情况。
+         */
+        mainBtn.postDelayed({ render(RecorderService.state.value) }, 600)
+        mainBtn.postDelayed({ render(RecorderService.state.value) }, 2_000)
+
         // 从设置页回来时补排一次：首次安装没填凭据时任务会直接成功结束，
         // 填完 Key 不补排的话，已录片段要等下一次封片才转写。
         if (AsrSettings.phoneTranscribeEnabled(this)) TranscribeWorker.enqueue(this)
@@ -116,7 +164,10 @@ class MainActivity : AppCompatActivity() {
     private fun render(state: RecordingState) {
         mainBtn.text = if (RecorderService.running) "停止录音" else "开始录音"
         statusView.text = when {
-            !RecorderService.running -> "已停止（重启手机后需手动打开本页恢复）"
+            // 静默时服务是活的，但麦克风已释放 —— 不能显示成"已停止"，否则像出故障了
+            RecorderService.quietMode ->
+                "夜间静默中 · ${QuietHours.hhmm(QuietHours.endMin(this))} 自动恢复录音"
+            !RecorderService.running -> "已停止（点「开始录音」恢复）"
             state.active -> "正在录制 ${state.segmentId ?: ""} · 已录 ${mmss(state.seconds)}"
             else -> "监听中（等待人声 · 静音 30 秒才收尾）"
         }
@@ -125,6 +176,22 @@ class MainActivity : AppCompatActivity() {
         if (System.currentTimeMillis() - lastArchiveAt > 5_000) {
             refreshQueue()
             refreshArchive()
+        }
+        refreshQuiet()
+    }
+
+    /** 夜间静默一行说明：开没开、窗口多长、现在是不是正在静默。 */
+    private fun refreshQuiet() {
+        if (!::quietView.isInitialized) return
+        quietView.text = if (!QuietHours.enabled(this)) {
+            "夜间静默：已关闭（全天 24 小时录音）"
+        } else {
+            val tail = if (QuietHours.isQuietNow(this)) {
+                "· 现在处于静默中"
+            } else {
+                "· 下次 ${QuietHours.hhmm(QuietHours.startMin(this))} 起静默"
+            }
+            "夜间静默：${QuietHours.describe(this)} $tail"
         }
     }
 
@@ -254,9 +321,18 @@ class MainActivity : AppCompatActivity() {
             text = "识别引擎：加载中"
             textSize = 13f
             setTextColor(Color.parseColor("#3468E8"))
-            setPadding(0, 0, 0, pad)
+            setPadding(0, 0, 0, pad / 3)
         }
         root.addView(engineView)
+
+        // 夜间静默（0.7.0）：省电的开关，一行说清「几点到几点、现在是不是在休息」
+        quietView = TextView(this).apply {
+            text = "夜间静默：加载中"
+            textSize = 13f
+            setTextColor(Color.parseColor("#0B8A57"))
+            setPadding(0, 0, 0, pad)
+        }
+        root.addView(quietView)
 
         // ---- 实时文字 ----
         root.addView(TextView(this).apply {
@@ -356,10 +432,10 @@ class MainActivity : AppCompatActivity() {
         })
 
         val note = TextView(this).apply {
-            text = "0.6.2：3 分钟一段 · 96kbps · 静音 30 秒才收尾。\n" +
-                "录音与解析分开：手机只负责录和传，文字可在电脑端解析。\n" +
-                "自启动、电池优化、立即上传、本机转写，都在「设置」里。\n" +
-                "重启手机后需手动打开本页重新开始录音（Android 14+ 系统限制）。"
+            text = "0.7.0：夜间静默默认 23:00 → 07:00（可在「设置」里改或关闭）。\n" +
+                "静默期间释放麦克风、停心跳与实时文字，几乎不耗电；到点自动恢复录音。\n" +
+                "3 分钟一段 · 96kbps · 静音 30 秒才收尾；录音与解析分开，手机只负责录和传。\n" +
+                "重启手机后首次仍需手动打开本页（Android 14+ 限制），打开即自动开始录音。"
             textSize = 12f
             setTextColor(Color.parseColor("#999999"))
             setPadding(0, pad, 0, 0)
